@@ -127,7 +127,8 @@ kbd {
   color: var(--gold-soft);
   opacity: 0; transition: opacity 0.35s, transform 0.35s;
   pointer-events: none;
-  white-space: nowrap; max-width: 52%; overflow: hidden; text-overflow: ellipsis;
+  /* quebra a linha em vez de cortar com "..." e fica estreito o bastante para não passar por cima do quadro de missões */
+  white-space: normal; max-width: 34%; text-align: center; border-radius: 0.9em;
 }
 .note.show { opacity: 1; transform: translate(-50%, 0); }
 /* com o nome da região na tela, o aviso desce um pouco para não cobrir o nome */
@@ -173,6 +174,12 @@ kbd {
 .quest.pop { animation: pop 0.45s ease-out; }
 .quest-title { font: 700 0.72em/1.2 var(--font-display); color: var(--gold-soft); }
 .quest-text { font-size: 0.7em; line-height: 1.35; color: var(--text); margin-top: 0.15em; }
+/* missão principal com "!" e as outras missões em andamento, menores, embaixo (toque numa para ela virar a principal) */
+.quest-mark { display: inline-block; margin-right: 0.35em; padding: 0 0.38em; border-radius: 0.3em; background: var(--gold); color: #2a1d10; font-weight: 800; }
+.quest-others { display: grid; justify-items: end; gap: 0.25em; max-height: 34vh; overflow-y: auto; pointer-events: auto; }
+.quest-other { font: 600 0.6em/1.25 var(--font-display); color: var(--gold-soft); background: rgba(28, 22, 48, 0.6); border: 0; border-right: 2px solid rgba(242, 193, 78, 0.45); border-radius: 0.5em 0 0 0.5em; padding: 0.3em 0.6em; text-align: right; cursor: pointer; opacity: 0.85; }
+.quest-other:hover { opacity: 1; }
+#frame.tut-on .side .quest-others { display: none !important; }
 
 /* Dica de controles */
 .hint {
@@ -919,6 +926,8 @@ class UI {
     this.quest.hidden = true;
     this.questTitle = h('div', 'quest-title', this.quest);
     this.questText = h('div', 'quest-text', this.quest);
+    this.questOthers = h('div', 'quest-others', this.side);
+    this.questOthers.hidden = true;
 
     this.hint = h('div', 'hint', root);
     this.hint.hidden = true;
@@ -1093,9 +1102,27 @@ class UI {
     if (!title) { this.quest.hidden = true; return; }
     const changed = this.questText.textContent !== this.fmt(text);
     this.quest.hidden = false;
-    this.questTitle.textContent = title;
+    this.questTitle.innerHTML = '<span class="quest-mark">!</span>';
+    this.questTitle.append(title);
     this.questText.textContent = this.fmt(text);
     if (changed) { this.quest.classList.remove('pop'); void this.quest.offsetWidth; this.quest.classList.add('pop'); }
+  }
+
+  // as outras missões em andamento, menores, embaixo da principal. Tocar numa faz ela virar a principal.
+  setQuestList(items, onPick) {
+    const key = items.map((it) => it.id).join('|');
+    if (this.questOthers.dataset.key === key) return;
+    this.questOthers.dataset.key = key;
+    this.questOthers.innerHTML = '';
+    this.questOthers.hidden = !items.length;
+    for (const it of items) {
+      const b = h('button', 'quest-other', this.questOthers, it.title);
+      b.type = 'button';
+      let done = false;
+      const pick = (e) => { e.preventDefault(); e.stopPropagation(); if (done) return; done = true; onPick(it.id); };
+      b.addEventListener('touchend', pick);
+      b.addEventListener('click', pick);
+    }
   }
 
   // ---------- Pausa ----------
@@ -1865,6 +1892,8 @@ const Quests = {
 
   refresh(game) {
     const s = game.state, id = s.tracked;
+    const others = Object.keys(s.quests).filter((k) => k !== id && !s.quests[k].done && this.def(k));
+    game.ui.setQuestList?.(others.map((k) => ({ id: k, title: this.def(k).title })), (k) => this.track(game, k));
     if (!id || !s.quests[id]) { game.ui.setQuest(null); return; }
     game.ui.setQuest('Missão: ' + this.def(id).title, this.text(game, id));
   },
@@ -2589,8 +2618,11 @@ class Hair {
       const q = p[i];
       const vx = (q.x - q.px) * dmp, vy = (q.y - q.py) * dmp;
       q.px = q.x; q.py = q.y;
-      q.x += vx + drift + sway * (i / n);
+      // o vento que leva o cabelo para trás só age no que está no ar: apoiado no chão ou na água ele fica parado
+      // (antes ele puxava o cabelo esticado por cima das beiradas, e o cabelo ficava "voando")
+      q.x += vx + (q.ground ? 0 : drift) + sway * (i / n);
       q.y += vy + g;
+      q.ground = false;
     }
 
     // só os sólidos perto do cabelo
@@ -2624,6 +2656,27 @@ class Hair {
         r2.x += (ax - facing * seg * 1.3 - r2.x) * 0.15;
       }
       for (let i = 2; i < n; i++) collide(p[i], near);
+      // escadarias (rampas): o cabelo deita nos degraus em vez de atravessar e cair até o andar de baixo
+      if (o.ramps) for (const r of o.ramps) {
+        const xa = Math.min(r.x1, r.x2), xb = Math.max(r.x1, r.x2);
+        for (let i = 2; i < n; i++) {
+          const q = p[i];
+          if (q.x <= xa || q.x >= xb) continue;
+          const ry = r.y1 + ((q.x - r.x1) / (r.x2 - r.x1)) * (r.y2 - r.y1);
+          if (q.y > ry - 3 && q.py <= ry + 6) { q.y = ry - 3; q.px = q.x - (q.x - q.px) * 0.4; q.ground = true; }
+        }
+      }
+    }
+    // o cabelo nunca se solta da cabeça: se um elo ficou esticado demais (preso num chão ao descer
+    // uma escada, por exemplo), ele vem atrás do anterior, levando junto a velocidade
+    const maxD = seg * 1.08;
+    for (let i = 1; i < n; i++) {
+      const a = p[i - 1], b = p[i];
+      const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
+      if (d > maxD) {
+        const k = maxD / d, nx = a.x + dx * k, ny = a.y + dy * k;
+        b.px += nx - b.x; b.py += ny - b.y; b.x = nx; b.y = ny;
+      }
     }
   }
 
@@ -2940,9 +2993,9 @@ class Hair {
     const grad = ctx.createLinearGradient(p[0].x, p[0].y, p[n - 1].x, p[n - 1].y);
     const ash = o.ash || 0;
     const mix = (c, g2) => { const a = parseInt(c.slice(1), 16), b = parseInt(g2.slice(1), 16); const ch = (sh) => Math.round(((a >> sh) & 255) * (1 - ash) + ((b >> sh) & 255) * ash); return `rgb(${ch(16)},${ch(8)},${ch(0)})`; };
-    grad.addColorStop(0, mix('#ffd86b', '#b8ad9c'));
-    grad.addColorStop(0.5, mix('#f5bf47', '#a39886'));
-    grad.addColorStop(1, mix('#e8a23a', '#8e8472'));
+    grad.addColorStop(0, mix('#ffd86b', '#9a6438'));
+    grad.addColorStop(0.5, mix('#f5bf47', '#7e4e2a'));
+    grad.addColorStop(1, mix('#e8a23a', '#643c20'));
     this.drawAura(ctx, mid, time, magic);
     ctx.shadowColor = `rgba(255,${206 - magic * 20},${110 - magic * 40},${Math.min(1, 0.35 + glow * 0.5 + magic * 0.4) * (1 - ash)})`;
     ctx.shadowBlur = (6 + glow * 16 + magic * 14) * (1 - ash);
@@ -3009,7 +3062,7 @@ class Hair {
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     this.drawAura(ctx, p, time, magic, 0.6);
     const grad = ctx.createLinearGradient(p[0][0], p[0][1], p[n - 1][0], p[n - 1][1]);
-    grad.addColorStop(0, '#ffd86b'); grad.addColorStop(1, '#eeae3e');
+    grad.addColorStop(0, '#9a6438'); grad.addColorStop(1, '#7e4e2a');   // castanho depois do corte
     ctx.shadowColor = `rgba(255,${206 - magic * 20},${110 - magic * 40},${Math.min(1, 0.25 + glow * 0.4 + magic * 0.35)})`;
     ctx.shadowBlur = 4 + glow * 10 + magic * 10;
     ctx.fillStyle = grad;
@@ -3029,12 +3082,12 @@ class Hair {
     ctx.shadowBlur = 0;
     // mechas: luz por cima, sombra por baixo e a curva da ponta virada para dentro
     ctx.lineWidth = 1.1;
-    ctx.strokeStyle = 'rgba(255,244,200,0.75)';
+    ctx.strokeStyle = 'rgba(200,150,100,0.7)';
     ctx.beginPath(); smoothPath(ctx, p.map(([x, y], i) => [x + (left[i][0] - x) * 0.45, y + (left[i][1] - y) * 0.45])); ctx.stroke();
-    ctx.strokeStyle = 'rgba(190,120,30,0.55)';
+    ctx.strokeStyle = 'rgba(80,45,20,0.55)';
     ctx.beginPath(); smoothPath(ctx, p.map(([x, y], i) => [x + (right[i][0] - x) * 0.5, y + (right[i][1] - y) * 0.5])); ctx.stroke();
     if (k > 0.6) {
-      ctx.strokeStyle = `rgba(200,130,40,${(k - 0.6) * 1.2})`;
+      ctx.strokeStyle = `rgba(90,52,24,${(k - 0.6) * 1.2})`;
       ctx.beginPath();
       ctx.moveTo(end[0] + enx * wl * 0.8 - ux * 3, end[1] + eny * wl * 0.8 - uy * 3);
       ctx.quadraticCurveTo(end[0] + ux * 3.5, end[1] + uy * 3.5, end[0] - enx * wl * 0.8 - ux * 3, end[1] - eny * wl * 0.8 - uy * 3);
@@ -3092,19 +3145,20 @@ function collide(q, solids) {
   for (const s of solids) {
     // atravessou a borda de cima entre um quadro e outro: volta para cima
     if (q.x > s.x && q.x < s.x + s.w && q.py <= s.y - 3 && q.y > s.y - 3 && q.y >= s.y + s.h) {
-      q.y = s.y - 3; q.px = q.x - (q.x - q.px) * 0.4; continue;
+      q.y = s.y - 3; q.px = q.x - (q.x - q.px) * 0.4; q.ground = true; continue;
     }
     if (q.x <= s.x || q.x >= s.x + s.w || q.y <= s.y - 3 || q.y >= s.y + s.h) continue;
     if (s.oneWay) {
       if (q.py <= s.y - 2) {
         q.y = s.y - 3;
         q.px = q.x - (q.x - q.px) * 0.4;
+        q.ground = true;
       }
       continue;
     }
     const dl = q.x - s.x, dr = s.x + s.w - q.x, dtop = q.y - (s.y - 3), db = s.y + s.h - q.y;
     const m = Math.min(dl, dr, dtop, db);
-    if (m === dtop) { q.y = s.y - 3; q.px = q.x - (q.x - q.px) * 0.4; }
+    if (m === dtop) { q.y = s.y - 3; q.px = q.x - (q.x - q.px) * 0.4; q.ground = true; }
     else if (m === db) q.y = s.y + s.h;
     else if (m === dl) q.x = s.x;
     else q.x = s.x + s.w;
@@ -3484,16 +3538,18 @@ function drawMusgo(ctx, x, y, p, t) {
 }
 
 function drawHead(ctx, x, y, p, t) {
+  // depois do corte o cabelo fica castanho (a franja e o topo da cabeça também)
+  const HC = p.hair?.short ? { hair: '#8a5730', hairDark: '#6e4224', hairLight: '#b07c4c' } : C;
   // cabelo de trás
-  ctx.fillStyle = C.hairDark;
+  ctx.fillStyle = HC.hairDark;
   ctx.beginPath(); ctx.ellipse(x - 3, y + 0.5, 11, 11.5, 0, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = C.hair;
+  ctx.fillStyle = HC.hair;
   ctx.beginPath(); ctx.ellipse(x - 2, y - 1, 11, 11, 0, 0, Math.PI * 2); ctx.fill();
   // rosto
   ctx.fillStyle = C.skin;
   ctx.beginPath(); ctx.ellipse(x + 2.6, y + 2, 8.6, 9, 0, 0, Math.PI * 2); ctx.fill();
   // franja
-  ctx.fillStyle = C.hair;
+  ctx.fillStyle = HC.hair;
   ctx.beginPath();
   ctx.moveTo(x - 7, y - 4);
   ctx.quadraticCurveTo(x + 2, y - 15, x + 11.5, y - 3.5);
@@ -3501,7 +3557,7 @@ function drawHead(ctx, x, y, p, t) {
   ctx.quadraticCurveTo(x + 3.5, y - 6, x + 0, y - 3);
   ctx.quadraticCurveTo(x - 3, y - 5, x - 7, y - 4);
   ctx.fill();
-  ctx.strokeStyle = C.hairLight; ctx.lineWidth = 1;
+  ctx.strokeStyle = HC.hairLight; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.arc(x - 1, y - 2, 8.5, -2.6, -1.4); ctx.stroke();
 
   // olho: de perfil só aparece UM olho, como em todos os outros personagens do jogo.
@@ -3983,7 +4039,7 @@ class Player {
   updateHair(dt, area) {
     const ax = this.cx - this.facing * 7;
     const ay = this.feet - 55;
-    const opts = { time: this.time };
+    const opts = { time: this.time, ramps: area.ramps };
     const solids = area.hairSolids ? area.hairSolids() : area.solids;
     if (this.hair.short) {
       // cabelo curto: balança solto; quem vai até o gancho é a corda, presa na mão da frente
@@ -3993,7 +4049,7 @@ class Player {
       else if (this.reach) { const t = this.reach.target; ro.lasso = { x: t.hairX ?? t.x, y: t.hairY ?? t.y, extend: this.reach.k }; }
       this.ropeOn = !!ro.lasso;
       if (this.ropeOn) this.rope.update(dt, this.cx + this.facing * 9, this.feet - 50, this.facing, solids, ro);
-      this.hair.update(dt, ax, ay, this.facing, solids, { time: this.time });
+      this.hair.update(dt, ax, ay, this.facing, solids, { time: this.time, ramps: area.ramps });
       return;
     }
     if (this.lasso) opts.lasso = { x: this.lasso.hook.x, y: this.lasso.hook.y, extend: this.lasso.phase === 'throw' ? this.lasso.extend : 1 };
@@ -7312,6 +7368,7 @@ class Floresta extends Area {
     this.oneWay(4410, 920, 80);                  // degrau de cogumelo: de volta da prateleira de baixo para a entrada
     this.solid(4880, 500, 40, 430);            // parede direita, acima da porta
     this.solid(4880, 1030, 40, 170);
+    this.solid(4880, 1000, 40, 30);              // soleira da porta: tapa o buraco que ficava entre o chão e a parede, na saída
     this.solid(4170, 460, 750, 40);            // teto
     if (!this.getS('espinhos', false)) this.thorns = this.solid(4580, 860, 40, 140, { id: 'espinhos' });
     if (!this.getS('porta', false)) this.door = this.solid(4884, 930, 32, 70, { id: 'porta' });
@@ -8744,6 +8801,9 @@ class Reino extends Area {
     // beco: caixotes, ressalto e telhados com passagem em arco por baixo
     this.solid(5560, 1140, 60, 60);
     this.solid(5630, 1080, 64, 120);
+    // caixote-degrau do outro lado: quem vem do castelo (ou do cais) volta para a cidade subindo pelos caixotes.
+    // Antes a pilha de 120 px ficava alta demais para o pulo (uns 100 px) e a Lira não conseguia voltar.
+    this.solid(5694, 1140, 56, 60);
     this.oneWay(5730, 880, 110);
     this.hook({ id: 'beco', x: 5785, y: 828, landing: { x: 5785, y: 880 }, label: 'Subir' });
     this.solid(ROOF_A.x, ROOF_A.y, ROOF_A.w, 260);
@@ -9088,9 +9148,11 @@ class Reino extends Area {
       g.fillStyle = '#8f8a9a'; roundRect(g, 6520, 1150, 60, 50, 8); g.fill();
       g.fillStyle = '#5a3e2e'; g.fillRect(6516, 1110, 6, 44); g.fillRect(6578, 1110, 6, 44); g.fillRect(6512, 1106, 76, 6);
       // escada do cais
+      // (antes os degraus ficavam todos na mesma altura e a água aparecia solta embaixo da rua, como um retângulo azul)
+      g.fillStyle = '#3a3448'; g.fillRect(6690, G + 2, 120, 58);
       g.fillStyle = '#a99c8c';
-      for (let i = 0; i < 5; i++) g.fillRect(6700 + i * 18, G - 4 + i * 0, 90 - i * 18, 4);
-      g.fillStyle = '#7a8fb0'; g.fillRect(6690, G + 20, 120, 40);
+      for (let i = 0; i < 5; i++) g.fillRect(6694 + i * 14, G + 2 + i * 9, 112 - i * 14, 5);
+      g.fillStyle = '#7a8fb0'; g.fillRect(6690, G + 48, 120, 12);
       signpost(g, 6660, G, 'Cais');
       castleGate(g, 7060);
     }
@@ -9358,7 +9420,7 @@ function alley(g) {
   g.fillStyle = 'rgba(30,20,40,0.35)'; g.fillRect(ALLEY.x0, 700, ALLEY.x1 - ALLEY.x0, G - 700);
   P.stones(g, ALLEY.x0, 700, 340, 500, '#8e7e8a', 11);
   // caixotes
-  P.crate(g, 5560, 1140, 60, 60); P.crate(g, 5630, 1080, 64, 60); P.crate(g, 5630, 1140, 64, 60);
+  P.crate(g, 5560, 1140, 60, 60); P.crate(g, 5630, 1080, 64, 60); P.crate(g, 5630, 1140, 64, 60); P.crate(g, 5694, 1140, 56, 60);
   g.fillStyle = '#6e4a32'; g.fillRect(5730, 880, 110, 8); g.fillRect(5736, 888, 4, 40); g.fillRect(5830, 888, 4, 40);
   g.fillStyle = '#c6a45a'; g.beginPath(); g.arc(5785, 828, 6, 0, Math.PI * 2); g.fill();
   // prédios com passagem em arco
@@ -11037,6 +11099,7 @@ class Castelo extends Area {
       { cam: { x: null } },
     ], () => {
       this.memory = 0; this.memoryOut = false;
+      q.hidden = true;   // a Rainha volta para baixo, para junto do Rei (não fica uma segunda Rainha no berçário)
       Quests.complete(g, 'lembranca');
       g.state.set('origem-lembranca');
       g.audio?.music('castelo');
@@ -13094,7 +13157,7 @@ const CX = {
       N('Um som seco, frio. O peso que a Lira carregou a vida inteira some de uma vez.'),
     ],
     apaga: [
-      N('Na mão do Aldo, a mecha comprida perde o brilho. O dourado escorre dela e fica cinza, como cinza de lareira.'),
+      N('Na mão do Aldo, a mecha comprida perde o brilho. O dourado escorre dela e fica castanho, como os meus cabelos de agora.'),
       AL('Não... não, não. Por que ela está apagando?'),
     ],
     reacao: [
@@ -13107,7 +13170,7 @@ const CX = {
       L('A luz nunca esteve nas pontas, Aldo. Ela fica com quem divide. Nunca com quem pega.'),
     ],
     solta: [
-      N('A mecha cinza se desfaz em brilhos entre os dedos do Aldo. Os brilhos sobem e vão juntar-se à luz do disco.'),
+      N('A mecha castanha se desfaz em brilhos entre os dedos do Aldo. Os brilhos sobem e vão juntar-se à luz do disco.'),
       AL('Eu passei a vida inteira tentando guardar a luz. E ela foge de mão fechada.'),
       N('O caco de ferro-frio cai no chão do terraço. O Aldo não se mexe mais.'),
     ],
@@ -14469,8 +14532,8 @@ class Santuario extends Area {
       ctx.fillStyle = '#7a6a84'; ctx.fillRect(S.gap.x0, G, S.gap.x1 - S.gap.x0, 12); ctx.fillStyle = '#8a7a90'; ctx.fillRect(S.gap.x0, G, S.gap.x1 - S.gap.x0, 3);
       ctx.strokeStyle = 'rgba(30,20,40,0.6)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(S.gap.x0 + 20, G + 3); ctx.lineTo(S.gap.x0 + 120, G + 8); ctx.lineTo(S.gap.x0 + 200, G + 2); ctx.stroke();
     }
-    // Aldo pendurado na beira
-    if (f === 'resgate') {
+    // Aldo pendurado na beira (some quando ele é salvo, para não ficar dois Aldos)
+    if (f === 'resgate' && !this.game.state.flag('aldo-salvo') && !this.game.state.flag('aldo-caio')) {
       const hx = W - 62, hy = S.dais.top, sway = Math.sin(t * 3) * 3;
       ctx.save(); ctx.translate(hx + 8 + sway, hy);
       ctx.strokeStyle = '#e8c0a0'; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(-6, 2); ctx.lineTo(-2, 24); ctx.moveTo(4, 2); ctx.lineTo(2, 24); ctx.stroke();
@@ -14776,7 +14839,7 @@ class Lago extends Area {
       id: 'barco', get x() { return area.boat.x - 75; }, y: WL - 50, w: 150, h: 50,
       get label() { return LG.barcoCaio; },
       get hidden() { return area.boat.on || !area.boatDock(); },
-      get zone() { const d = area.boatDock(); return d ? { x0: d.land - 60, x1: d.land + 60, y0: G - 8, y1: G + 8 } : { x0: -1, x1: -1, y0: 0, y1: 0 }; },
+      get zone() { const d = area.boatDock(); return d ? { x0: d.land - 110, x1: d.land + 110, y0: G - 8, y1: G + 8 } : { x0: -1, x1: -1, y0: 0, y1: 0 }; },
       get prompt() { return { x: area.boat.x, y: WL - 70 }; },
       use: () => this.embark(),
     });
@@ -14828,7 +14891,7 @@ class Lago extends Area {
   // ponto de desembarque onde o barco está parado (ou perto, devagar)
   boatDock() {
     const b = this.boat;
-    return DOCKS.find((d) => Math.abs(b.x - d.bx) < 95 && (!d.secret || this.getS('gruta', false))) || null;
+    return DOCKS.find((d) => Math.abs(b.x - d.bx) < 200 && (!d.secret || this.getS('gruta', false))) || null;
   }
 
   onEnter(data) {
@@ -14906,12 +14969,17 @@ class Lago extends Area {
   }
 
   // no barco, o cabelo descansa no convés e na superfície da água (não afunda até o fundo do lago)
+  // em terra, o cabelo que cai das ilhas também boia na água em vez de ficar pendurado no ar até o fundo.
+  // No barco, só a água conta: o cabelo não fica mais apoiado em cima dos cais e das ilhas, na altura da cabeça.
   hairSolids() {
-    if (!this.boat.on) return this.solids;
+    if (!this.boat.on) {
+      if (!this._lake) this._lake = { x: 20, y: WL - 4, w: W - 40, h: H - WL };
+      return [...this.solids, this._lake];
+    }
     const b = this.boat;
     if (!this._water) this._water = { x: 0, y: WL - 6, w: 1400, h: 500 };
     this._water.x = b.x - 700; this._water.y = Math.min(WL - 6, this.wave(b.x) - 4);
-    return [...this.solids, this._water];
+    return [this._water];
   }
 
   updateBoat(dt) {
@@ -14966,7 +15034,7 @@ class Lago extends Area {
     p.facing = b.dir;
     // ações
     this.focusObj = null; this.focusHook = null; this.focusRestore = null;
-    this.focusDock = !locked && Math.abs(b.v) < 90 ? this.boatDock() : null;
+    this.focusDock = !locked && Math.abs(b.v) < 160 ? this.boatDock() : null;
     this.focusTarget = !locked && !p.reach ? this.hairTarget() : null;
     if (!locked) {
       if (this.focusDock && inp.hit('interact')) { inp.consume('interact'); this.disembark(this.focusDock); return; }
@@ -16148,7 +16216,7 @@ const P = __m["js/game/render/props.js"];
 
 DIARIO.push({ group: 'Depois da luz', items: [
   { id: 'retorno', title: 'A volta para casa', text: 'Desci a montanha com o Caio ao amanhecer. Valdouro inteira estava acordada, com todas as lanternas acesas.', has: (s) => s.flag('epilogo') },
-  { id: 'corte', title: 'O cabelo curto', text: 'No Terraço do Primeiro Sol, o Aldo cortou os meus cabelos com um caco da gaiola. Na mão dele, a mecha ficou cinza. Em mim ficou uma luz pequena, na altura do ombro. A luz fica com quem divide.', has: (s) => s.flag('cabelo-curto') },
+  { id: 'corte', title: 'O cabelo curto', text: 'No Terraço do Primeiro Sol, o Aldo cortou os meus cabelos com um caco da gaiola. Na mão dele, a mecha ficou castanha. Em mim ficou uma luz pequena, na altura do ombro. A luz fica com quem divide.', has: (s) => s.flag('cabelo-curto') },
   { id: 'corda', title: 'A corda do Caio', text: 'Sem cabelo comprido para laçar, o Caio me deu a corda de gancho dele. Ela sobe nas argolas e balança nos galhos como os meus cabelos faziam.', has: (s) => s.flag('corda') },
   { id: 'paiMae', title: 'Mãe e pai', text: 'A Rainha Celina e o Rei Dimas vieram a pé, sem coroa. A minha mãe me reconheceu pelo cabelo curto: era assim quando eu nasci. Eu chamei os dois de mãe e pai pela primeira vez.', has: (s) => s.flag('epilogo') },
   { id: 'cancao', title: 'A canção do berçário', text: 'A minha mãe cantou a canção da caixinha de música no meio da praça, e eu cantei a segunda parte junto. Eu nunca tinha esquecido.', has: (s) => s.flag('epilogo') },
