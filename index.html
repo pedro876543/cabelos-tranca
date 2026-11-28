@@ -173,6 +173,12 @@ kbd {
 .quest.pop { animation: pop 0.45s ease-out; }
 .quest-title { font: 700 0.72em/1.2 var(--font-display); color: var(--gold-soft); }
 .quest-text { font-size: 0.7em; line-height: 1.35; color: var(--text); margin-top: 0.15em; }
+/* missão principal com "!" e as outras missões em andamento, menores, embaixo (toque numa para ela virar a principal) */
+.quest-mark { display: inline-block; margin-right: 0.35em; padding: 0 0.38em; border-radius: 0.3em; background: var(--gold); color: #2a1d10; font-weight: 800; }
+.quest-others { display: grid; justify-items: end; gap: 0.25em; max-height: 34vh; overflow-y: auto; pointer-events: auto; }
+.quest-other { font: 600 0.6em/1.25 var(--font-display); color: var(--gold-soft); background: rgba(28, 22, 48, 0.6); border: 0; border-right: 2px solid rgba(242, 193, 78, 0.45); border-radius: 0.5em 0 0 0.5em; padding: 0.3em 0.6em; text-align: right; cursor: pointer; opacity: 0.85; }
+.quest-other:hover { opacity: 1; }
+#frame.tut-on .side .quest-others { display: none !important; }
 
 /* Dica de controles */
 .hint {
@@ -919,6 +925,8 @@ class UI {
     this.quest.hidden = true;
     this.questTitle = h('div', 'quest-title', this.quest);
     this.questText = h('div', 'quest-text', this.quest);
+    this.questOthers = h('div', 'quest-others', this.side);
+    this.questOthers.hidden = true;
 
     this.hint = h('div', 'hint', root);
     this.hint.hidden = true;
@@ -1093,9 +1101,27 @@ class UI {
     if (!title) { this.quest.hidden = true; return; }
     const changed = this.questText.textContent !== this.fmt(text);
     this.quest.hidden = false;
-    this.questTitle.textContent = title;
+    this.questTitle.innerHTML = '<span class="quest-mark">!</span>';
+    this.questTitle.append(title);
     this.questText.textContent = this.fmt(text);
     if (changed) { this.quest.classList.remove('pop'); void this.quest.offsetWidth; this.quest.classList.add('pop'); }
+  }
+
+  // as outras missões em andamento, menores, embaixo da principal. Tocar numa faz ela virar a principal.
+  setQuestList(items, onPick) {
+    const key = items.map((it) => it.id).join('|');
+    if (this.questOthers.dataset.key === key) return;
+    this.questOthers.dataset.key = key;
+    this.questOthers.innerHTML = '';
+    this.questOthers.hidden = !items.length;
+    for (const it of items) {
+      const b = h('button', 'quest-other', this.questOthers, it.title);
+      b.type = 'button';
+      let done = false;
+      const pick = (e) => { e.preventDefault(); e.stopPropagation(); if (done) return; done = true; onPick(it.id); };
+      b.addEventListener('touchend', pick);
+      b.addEventListener('click', pick);
+    }
   }
 
   // ---------- Pausa ----------
@@ -1865,6 +1891,8 @@ const Quests = {
 
   refresh(game) {
     const s = game.state, id = s.tracked;
+    const others = Object.keys(s.quests).filter((k) => k !== id && !s.quests[k].done && this.def(k));
+    game.ui.setQuestList?.(others.map((k) => ({ id: k, title: this.def(k).title })), (k) => this.track(game, k));
     if (!id || !s.quests[id]) { game.ui.setQuest(null); return; }
     game.ui.setQuest('Missão: ' + this.def(id).title, this.text(game, id));
   },
@@ -2589,8 +2617,11 @@ class Hair {
       const q = p[i];
       const vx = (q.x - q.px) * dmp, vy = (q.y - q.py) * dmp;
       q.px = q.x; q.py = q.y;
-      q.x += vx + drift + sway * (i / n);
+      // o vento que leva o cabelo para trás só age no que está no ar: apoiado no chão ou na água ele fica parado
+      // (antes ele puxava o cabelo esticado por cima das beiradas, e o cabelo ficava "voando")
+      q.x += vx + (q.ground ? 0 : drift) + sway * (i / n);
       q.y += vy + g;
+      q.ground = false;
     }
 
     // só os sólidos perto do cabelo
@@ -2624,6 +2655,17 @@ class Hair {
         r2.x += (ax - facing * seg * 1.3 - r2.x) * 0.15;
       }
       for (let i = 2; i < n; i++) collide(p[i], near);
+    }
+    // o cabelo nunca se solta da cabeça: se um elo ficou esticado demais (preso num chão ao descer
+    // uma escada, por exemplo), ele vem atrás do anterior, levando junto a velocidade
+    const maxD = seg * 1.08;
+    for (let i = 1; i < n; i++) {
+      const a = p[i - 1], b = p[i];
+      const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
+      if (d > maxD) {
+        const k = maxD / d, nx = a.x + dx * k, ny = a.y + dy * k;
+        b.px += nx - b.x; b.py += ny - b.y; b.x = nx; b.y = ny;
+      }
     }
   }
 
@@ -3092,19 +3134,20 @@ function collide(q, solids) {
   for (const s of solids) {
     // atravessou a borda de cima entre um quadro e outro: volta para cima
     if (q.x > s.x && q.x < s.x + s.w && q.py <= s.y - 3 && q.y > s.y - 3 && q.y >= s.y + s.h) {
-      q.y = s.y - 3; q.px = q.x - (q.x - q.px) * 0.4; continue;
+      q.y = s.y - 3; q.px = q.x - (q.x - q.px) * 0.4; q.ground = true; continue;
     }
     if (q.x <= s.x || q.x >= s.x + s.w || q.y <= s.y - 3 || q.y >= s.y + s.h) continue;
     if (s.oneWay) {
       if (q.py <= s.y - 2) {
         q.y = s.y - 3;
         q.px = q.x - (q.x - q.px) * 0.4;
+        q.ground = true;
       }
       continue;
     }
     const dl = q.x - s.x, dr = s.x + s.w - q.x, dtop = q.y - (s.y - 3), db = s.y + s.h - q.y;
     const m = Math.min(dl, dr, dtop, db);
-    if (m === dtop) { q.y = s.y - 3; q.px = q.x - (q.x - q.px) * 0.4; }
+    if (m === dtop) { q.y = s.y - 3; q.px = q.x - (q.x - q.px) * 0.4; q.ground = true; }
     else if (m === db) q.y = s.y + s.h;
     else if (m === dl) q.x = s.x;
     else q.x = s.x + s.w;
@@ -7314,6 +7357,7 @@ class Floresta extends Area {
     this.oneWay(4410, 920, 80);                  // degrau de cogumelo: de volta da prateleira de baixo para a entrada
     this.solid(4880, 500, 40, 430);            // parede direita, acima da porta
     this.solid(4880, 1030, 40, 170);
+    this.solid(4880, 1000, 40, 30);              // soleira da porta: tapa o buraco que ficava entre o chão e a parede, na saída
     this.solid(4170, 460, 750, 40);            // teto
     if (!this.getS('espinhos', false)) this.thorns = this.solid(4580, 860, 40, 140, { id: 'espinhos' });
     if (!this.getS('porta', false)) this.door = this.solid(4884, 930, 32, 70, { id: 'porta' });
@@ -14779,7 +14823,7 @@ class Lago extends Area {
       id: 'barco', get x() { return area.boat.x - 75; }, y: WL - 50, w: 150, h: 50,
       get label() { return LG.barcoCaio; },
       get hidden() { return area.boat.on || !area.boatDock(); },
-      get zone() { const d = area.boatDock(); return d ? { x0: d.land - 60, x1: d.land + 60, y0: G - 8, y1: G + 8 } : { x0: -1, x1: -1, y0: 0, y1: 0 }; },
+      get zone() { const d = area.boatDock(); return d ? { x0: d.land - 110, x1: d.land + 110, y0: G - 8, y1: G + 8 } : { x0: -1, x1: -1, y0: 0, y1: 0 }; },
       get prompt() { return { x: area.boat.x, y: WL - 70 }; },
       use: () => this.embark(),
     });
@@ -14831,7 +14875,7 @@ class Lago extends Area {
   // ponto de desembarque onde o barco está parado (ou perto, devagar)
   boatDock() {
     const b = this.boat;
-    return DOCKS.find((d) => Math.abs(b.x - d.bx) < 95 && (!d.secret || this.getS('gruta', false))) || null;
+    return DOCKS.find((d) => Math.abs(b.x - d.bx) < 200 && (!d.secret || this.getS('gruta', false))) || null;
   }
 
   onEnter(data) {
@@ -14909,12 +14953,17 @@ class Lago extends Area {
   }
 
   // no barco, o cabelo descansa no convés e na superfície da água (não afunda até o fundo do lago)
+  // em terra, o cabelo que cai das ilhas também boia na água em vez de ficar pendurado no ar até o fundo.
+  // No barco, só a água conta: o cabelo não fica mais apoiado em cima dos cais e das ilhas, na altura da cabeça.
   hairSolids() {
-    if (!this.boat.on) return this.solids;
+    if (!this.boat.on) {
+      if (!this._lake) this._lake = { x: 20, y: WL - 4, w: W - 40, h: H - WL };
+      return [...this.solids, this._lake];
+    }
     const b = this.boat;
     if (!this._water) this._water = { x: 0, y: WL - 6, w: 1400, h: 500 };
     this._water.x = b.x - 700; this._water.y = Math.min(WL - 6, this.wave(b.x) - 4);
-    return [...this.solids, this._water];
+    return [this._water];
   }
 
   updateBoat(dt) {
@@ -14969,7 +15018,7 @@ class Lago extends Area {
     p.facing = b.dir;
     // ações
     this.focusObj = null; this.focusHook = null; this.focusRestore = null;
-    this.focusDock = !locked && Math.abs(b.v) < 90 ? this.boatDock() : null;
+    this.focusDock = !locked && Math.abs(b.v) < 160 ? this.boatDock() : null;
     this.focusTarget = !locked && !p.reach ? this.hairTarget() : null;
     if (!locked) {
       if (this.focusDock && inp.hit('interact')) { inp.consume('interact'); this.disembark(this.focusDock); return; }
