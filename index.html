@@ -2782,8 +2782,7 @@ class Hair {
   draw(ctx, glow = 0.5, time = 0, magic = 0) {
     if (this.piece) this.drawPiece(ctx, glow, time);
     if (this.short) {
-      this.drawShort(ctx, glow, time, magic);
-      this.drawSparks(ctx, glow, time, magic);
+      this.drawShort(ctx, glow, time, magic);   // castanho: sem brilho (quem brilha é a Lira)
       return;
     }
     const k = this.braidK ?? 0;
@@ -3060,11 +3059,8 @@ class Hair {
     }
     ctx.save();
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-    this.drawAura(ctx, p, time, magic, 0.6);
     const grad = ctx.createLinearGradient(p[0][0], p[0][1], p[n - 1][0], p[n - 1][1]);
     grad.addColorStop(0, '#9a6438'); grad.addColorStop(1, '#7e4e2a');   // castanho depois do corte
-    ctx.shadowColor = `rgba(255,${206 - magic * 20},${110 - magic * 40},${Math.min(1, 0.25 + glow * 0.4 + magic * 0.35)})`;
-    ctx.shadowBlur = 4 + glow * 10 + magic * 10;
     ctx.fillStyle = grad;
     ctx.beginPath();
     smoothPath(ctx, left, true);
@@ -4086,8 +4082,9 @@ class Player {
   draw(ctx) {
     const m = this.magic || 0, area = this.game.area;
     // faíscas douradas saindo dos cabelos enquanto a magia está ativa
+    // (cabelo curto: a magia vem da própria Lira, então as faíscas saem do corpo dela)
     if (m > 0.2 && area?.fx && Math.random() < m * (this.game.lowFx ? 0.5 : 0.9)) {
-      const vp = this.hair.visiblePts, q = vp[(Math.random() * vp.length) | 0];
+      const vp = this.hair.visiblePts, q = this.hair.short ? { x: this.cx + (Math.random() - 0.5) * 20, y: this.y + 6 + Math.random() * (this.feet - this.y - 10) } : vp[(Math.random() * vp.length) | 0];
       area.fx.emit({ x: q.x + (Math.random() - 0.5) * 6, y: q.y, vx: (Math.random() - 0.5) * 30, vy: -20 - Math.random() * 40, g: -15, size: 1.2 + Math.random() * 1.8, life: 0.6 + Math.random() * 0.6, color: Math.random() < 0.5 ? '#ffd56a' : '#ffe9a8', star: Math.random() < 0.5 });
     }
     // anel de ativação
@@ -4101,8 +4098,29 @@ class Player {
     const rope = this.hair.short && (this.game.state?.flag('corda') || this.ropeOn);
     this.hair.draw(ctx, this.glowLevel, this.time, m);
     if (rope && !this.ropeOn) this.drawRope(ctx);      // rolo de corda no quadril, atrás do corpo
+    if (this.hair.short) this.drawBodyGlow(ctx, m);   // depois do corte quem brilha é a Lira
     drawLira(ctx, this, this.time);
     if (rope && this.ropeOn) this.drawRope(ctx);       // corda esticada até o gancho, na frente
+  }
+
+  // brilho dourado em volta da Lira (depois do corte a magia vem dela, não do cabelo)
+  drawBodyGlow(ctx, m) {
+    const g = this.glowLevel || 0, t = this.time, pulse = 0.85 + Math.sin(t * 7) * 0.15;
+    const a = Math.min(1, 0.12 + g * 0.25 + m * 0.5) * pulse;
+    const cx = this.cx, cy = (this.y + this.feet) / 2, h = Math.max(30, this.feet - this.y), r = h * (0.55 + m * 0.3);
+    ctx.save(); ctx.globalCompositeOperation = 'lighter';
+    const rg = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+    rg.addColorStop(0, `rgba(255,214,120,${a * 0.55})`); rg.addColorStop(0.5, `rgba(255,190,80,${a * 0.25})`); rg.addColorStop(1, 'rgba(255,170,60,0)');
+    ctx.fillStyle = rg;
+    ctx.beginPath(); ctx.ellipse(cx, cy, r * 0.7, r, 0, 0, Math.PI * 2); ctx.fill();
+    // brilhinhos que giram em volta dela
+    const n = 1 + Math.round(m * 3);
+    for (let i = 0; i < n; i++) {
+      const ang = t * (2 + m * 2) + i * (Math.PI * 2 / n), sx = cx + Math.cos(ang) * r * 0.45, sy = cy + Math.sin(ang * 1.3) * h * 0.4;
+      ctx.fillStyle = `rgba(255,236,170,${Math.min(1, 0.3 + g * 0.4 + m * 0.5) * (0.5 + 0.5 * Math.sin(t * 9 + i * 2))})`;
+      ctx.beginPath(); ctx.arc(sx, sy, 1.3 + m, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
   }
 
   // corda de gancho: enrolada na cintura quando parada; esticada até o gancho quando em uso
