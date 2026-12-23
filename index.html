@@ -630,17 +630,25 @@ class Loop {
   start() { requestAnimationFrame(this.frame); }
   frame(ms) {
     const now = ms / 1000;
-    const d = Math.min(0.1, this.last == null ? 0 : now - this.last);
+    let d = this.last == null ? 0 : now - this.last;
     this.last = now;
+    if (d > 0.25) d = this.step;           // voltou de segundo plano: não tenta "alcançar" o tempo perdido
+    d = Math.min(0.1, d);
+    // Ritmo estável: quadros que duram quase 1/60 s (ou 2/60, 3/60) contam como exatos.
+    // Sem isso, as pequenas variações do relógio faziam alguns quadros rodarem 0 passos e outros 2,
+    // e a personagem e a câmera davam pequenos trancos.
+    const ratio = d / this.step, near = Math.round(ratio);
+    if (near >= 1 && Math.abs(ratio - near) < 0.1) d = near * this.step;
     this.acc += d;
     let n = 0;
-    while (this.acc >= this.step && n < 5) {
+    while (this.acc >= this.step - 1e-6 && n < 5) {
       this.update(this.step);
-      this.acc -= this.step;
+      this.acc = Math.max(0, this.acc - this.step);
       n++;
     }
     if (n === 5) this.acc = 0;
-    this.render(this.acc / this.step);
+    // em telas de 120 Hz o mundo muda 60 vezes por segundo: redesenhar um quadro igual só gasta bateria
+    if (n > 0 || !this.drawn) { this.render(this.acc / this.step); this.drawn = true; }
     requestAnimationFrame(this.frame);
   }
 }
@@ -723,10 +731,50 @@ return { get SceneManager() { return SceneManager; } };
 __m["js/engine/util.js"] = (function () {
 // Funções matemáticas e utilitárias usadas por todo o motor.
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+
+// Camada de fundo pronta: descobre (uma vez) em que linha começa o desenho, para não pintar
+// a parte transparente de cima a cada quadro, e desenha só o pedaço que aparece na tela.
+function layerTop(c) {
+  if (c._top != null) return c._top;
+  let top = 0;
+  try {
+    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, w = c.width;
+    top = c.height;
+    scan: for (let y = 0; y < c.height; y++) for (let x = 0; x < w; x += 2) if (d[(y * w + x) * 4 + 3] > 0) { top = y; break scan; }
+    top = Math.max(0, top - 2);
+  } catch (e) { top = 0; }
+  c._top = top;
+  return top;
+}
+function drawLayer(ctx, c, ox, oy, W, H) {
+  const t = layerTop(c);
+  const sx = Math.max(0, -ox), ex = Math.min(c.width, W - ox);
+  const sy = Math.max(t, -oy), ey = Math.min(c.height, H - oy);
+  if (ex <= sx || ey <= sy) return;
+  ctx.drawImage(c, sx, sy, ex - sx, ey - sy, ox + sx, oy + sy, ex - sx, ey - sy);
+}
+// névoa de distância: as camadas mais longe ficam mais claras e azuladas no alto (perspectiva aérea)
+function hazeLayer(c, color, amt) {
+  const g = c.getContext('2d'), t = layerTop(c);
+  g.save();
+  g.globalCompositeOperation = 'source-atop';
+  const gr = g.createLinearGradient(0, t, 0, Math.min(c.height, t + 380));
+  gr.addColorStop(0, color.replace('A', amt)); gr.addColorStop(1, color.replace('A', 0));
+  g.fillStyle = gr; g.fillRect(0, t, c.width, c.height - t);
+  g.restore();
+}
 const lerp = (a, b, t) => a + (b - a) * t;
 const approach = (v, target, step) =>
   v < target ? Math.min(v + step, target) : Math.max(v - step, target);
 const damp = (k, dt) => 1 - Math.exp(-k * dt);
+
+// Primeiro número de um gerador com semente, guardado (os fundos pedem o mesmo número a cada quadro).
+const FIRST = new Map();
+function seededFirst(seed) {
+  let v = FIRST.get(seed);
+  if (v === undefined) { const r = mulberry32(seed); v = r(); FIRST.set(seed, v); }
+  return v;
+}
 
 // Gerador pseudoaleatório com semente, para cenários sempre iguais.
 function mulberry32(seed) {
@@ -787,7 +835,8 @@ function shade(hex, amt) {
   return `rgb(${r | 0},${g | 0},${b | 0})`;
 }
 
-return { get clamp() { return clamp; }, get lerp() { return lerp; }, get approach() { return approach; }, get damp() { return damp; }, get mulberry32() { return mulberry32; }, get ease() { return ease; }, get smoothPath() { return smoothPath; }, get roundRect() { return roundRect; }, get shade() { return shade; } };
+mulberry32.first = seededFirst;
+return { get clamp() { return clamp; }, get lerp() { return lerp; }, get approach() { return approach; }, get damp() { return damp; }, get mulberry32() { return mulberry32; }, get ease() { return ease; }, get smoothPath() { return smoothPath; }, get roundRect() { return roundRect; }, get shade() { return shade; }, get drawLayer() { return drawLayer; }, get hazeLayer() { return hazeLayer; } };
 })();
 
 // ===== js/engine/camera.js =====
@@ -2503,20 +2552,45 @@ class Tweens {
   }
 }
 
+let HALO = null;
+function starHalo() {
+  if (HALO) return HALO;
+  HALO = document.createElement('canvas'); HALO.width = HALO.height = 32;
+  const g = HALO.getContext('2d'), rg = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+  rg.addColorStop(0, 'rgba(255,226,140,0.9)'); rg.addColorStop(0.35, 'rgba(255,200,90,0.35)'); rg.addColorStop(1, 'rgba(255,180,60,0)');
+  g.fillStyle = rg; g.fillRect(0, 0, 32, 32);
+  return HALO;
+}
+
 // Partículas leves (poeira, brilhos, tinta).
 class Particles {
   constructor() { this.items = []; }
   emit(p) { if (Particles.off && !p.keep) return; if (this.items.length > 400) this.items.shift(); this.items.push({ life: 1, age: 0, vx: 0, vy: 0, g: 0, size: 2, ...p }); }
   update(dt) {
-    for (const p of this.items) {
+    // atualiza e remove as que acabaram no mesmo laço, sem criar uma lista nova a cada quadro
+    const it = this.items;
+    let j = 0;
+    for (let i = 0; i < it.length; i++) {
+      const p = it[i];
       p.age += dt;
       p.vy += p.g * dt;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
+      if (p.age < p.life) it[j++] = p;
     }
-    this.items = this.items.filter((p) => p.age < p.life);
+    it.length = j;
   }
   draw(ctx) {
+    // halo suave das faíscas mágicas (uma imagem pronta, desenhada em modo de luz)
+    let halo = false;
+    for (const p of this.items) {
+      if (!p.star) continue;
+      if (!halo) { ctx.save(); ctx.globalCompositeOperation = 'lighter'; halo = true; }
+      const k = Math.max(0, 1 - p.age / p.life), r = p.size * 5;
+      ctx.globalAlpha = k * 0.55 * (p.alpha ?? 1);
+      ctx.drawImage(starHalo(), p.x - r, p.y - r, r * 2, r * 2);
+    }
+    if (halo) ctx.restore();
     for (const p of this.items) {
       const k = 1 - p.age / p.life;
       ctx.globalAlpha = Math.max(0, k) * (p.alpha ?? 1);
@@ -2802,6 +2876,22 @@ class Hair {
     this.drawLassoTip(ctx);
   }
 
+  // brilho dourado em volta do cabelo (substitui a sombra desfocada, que pesava muito no celular)
+  drawGlowBand(ctx, mid, glow, magic, scale = 1, fade = 1) {
+    const a = Math.min(1, 0.35 + glow * 0.5 + magic * 0.4) * fade;
+    if (a <= 0.01) return;
+    const blur = 6 + glow * 16 + magic * 14, g2 = Math.round(206 - magic * 20), b2 = Math.round(110 - magic * 40);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    for (const [w, k] of [[12 + blur * 1.1, 0.07], [9 + blur * 0.55, 0.11], [7 + blur * 0.2, 0.12]]) {
+      ctx.strokeStyle = `rgba(255,${g2},${b2},${a * k})`;
+      ctx.lineWidth = w * scale;
+      ctx.beginPath(); smoothPath(ctx, mid); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   // aura dourada larga atrás dos cabelos quando a magia está ativa (solto ou trançado)
   drawAura(ctx, mid, time, magic, scale = 1) {
     if (magic <= 0.02) return;
@@ -2837,9 +2927,8 @@ class Hair {
     ctx.save();
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     this.drawAura(ctx, mid, time, magic, 0.85);
+    this.drawGlowBand(ctx, mid, glow, magic, 1.05);
     // base da trança (um pouco mais escura: as sombras entre os gomos)
-    ctx.shadowColor = `rgba(255,${206 - magic * 20},${110 - magic * 40},${Math.min(1, 0.35 + glow * 0.5 + magic * 0.4)})`;
-    ctx.shadowBlur = 6 + glow * 16 + magic * 14;
     ctx.fillStyle = '#e3a73c';
     ctx.beginPath();
     smoothPath(ctx, left, true);
@@ -2940,11 +3029,10 @@ class Hair {
     ctx.save();
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     this.drawAura(ctx, mid, time, magic);
-    // todas as mechas de uma vez, com o brilho dourado (uma sombra só, leve no celular)
+    this.drawGlowBand(ctx, mid, glow, magic, 1.25 + (1 - taut) * 0.35);
+    // todas as mechas de uma vez
     const grad = ctx.createLinearGradient(p[0].x, p[0].y, p[n - 1].x, p[n - 1].y);
     grad.addColorStop(0, '#ffd86b'); grad.addColorStop(0.5, '#f5bf47'); grad.addColorStop(1, '#e8a23a');
-    ctx.shadowColor = `rgba(255,${206 - magic * 20},${110 - magic * 40},${Math.min(1, 0.35 + glow * 0.5 + magic * 0.4)})`;
-    ctx.shadowBlur = 6 + glow * 16 + magic * 14;
     ctx.fillStyle = grad;
     ctx.beginPath();
     for (const st of strands) shape(st);
@@ -2998,8 +3086,7 @@ class Hair {
     grad.addColorStop(0.5, mix('#f5bf47', '#7e4e2a'));
     grad.addColorStop(1, mix('#e8a23a', '#643c20'));
     this.drawAura(ctx, mid, time, magic);
-    ctx.shadowColor = `rgba(255,${206 - magic * 20},${110 - magic * 40},${Math.min(1, 0.35 + glow * 0.5 + magic * 0.4) * (1 - ash)})`;
-    ctx.shadowBlur = (6 + glow * 16 + magic * 14) * (1 - ash);
+    this.drawGlowBand(ctx, mid, glow, magic, 1, 1 - ash);
     ctx.fillStyle = grad;
     ctx.beginPath();
     smoothPath(ctx, left, true);
@@ -3129,10 +3216,11 @@ class Hair {
     if (this.lassoTip && this.lassoTip.done) {
       const t = this.lassoTip;
       ctx.save();
+      ctx.strokeStyle = 'rgba(255,206,110,0.28)';
+      ctx.lineWidth = 12;
+      ctx.beginPath(); ctx.arc(t.x, t.y, 9, 0, Math.PI * 2); ctx.stroke();
       ctx.strokeStyle = '#f5bf47';
       ctx.lineWidth = 4;
-      ctx.shadowColor = 'rgba(255,206,110,0.8)';
-      ctx.shadowBlur = 10;
       ctx.beginPath(); ctx.arc(t.x, t.y, 9, 0, Math.PI * 2); ctx.stroke();
       ctx.restore();
     }
@@ -3280,6 +3368,7 @@ const C = {
   patchA: '#e0b04a', patchB: '#c9a8ec', stitch: '#f5d77e', hem: '#d4b8f2',
   hair: '#f6c24f', hairDark: '#dc9a2e', hairLight: '#ffe394',
   eye: '#2e2443', blush: 'rgba(255,150,150,0.22)',
+  iris: '#6b4fa8', outline: 'rgba(72,36,70,0.55)', shoe: '#8a5aa8',
 };
 
 function limb(ctx, x, y, ang, len, w, color, bend = 0) {
@@ -3295,6 +3384,18 @@ function limb(ctx, x, y, ang, len, w, color, bend = 0) {
   ctx.quadraticCurveTo(kx, ky, ex, ey);
   ctx.stroke();
   return { x: ex, y: ey };
+}
+
+// perna em dois segmentos (coxa e canela) com o joelho dobrando para trás
+function leg2(ctx, x, y, ang, knee, w, color) {
+  const L = 9.5;
+  const kx = x + Math.sin(ang) * L, ky = y + Math.cos(ang) * L;
+  const a2 = ang - knee;
+  const ex = kx + Math.sin(a2) * L, ey = ky + Math.cos(a2) * L;
+  ctx.strokeStyle = color; ctx.lineWidth = w; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(kx, ky); ctx.lineTo(ex, ey); ctx.stroke();
+  // o pé acompanha um pouco a canela (ponta para baixo no ar, reto no chão)
+  return { x: ex, y: ey, tilt: Math.max(-0.5, Math.min(0.6, -a2 * 0.5)) };
 }
 
 function drawLira(ctx, p, t) {
@@ -3385,23 +3486,56 @@ function drawLira(ctx, p, t) {
     armA = armA + (1.75 - armA) * k;
   }
 
+  // joelhos: dobram quando a perna sobe no passo, no pulo encolhido e ao aterrissar
+  let kneeA = 0.06, kneeB = 0.06;
+  if (st === 'walk' || st === 'run') {
+    const ph = p.runPhase, amp = st === 'run' ? 1.05 : 0.6;
+    kneeA = 0.08 + amp * Math.max(0, -Math.cos(ph)); kneeB = 0.08 + amp * Math.max(0, Math.cos(ph));
+  } else if (st === 'jump') { kneeA = 1.0; kneeB = 0.45; }
+  else if (st === 'fall') { kneeA = 0.45; kneeB = 0.3; }
+  else if (st === 'land') { const k = Math.max(0, 1 - p.anim.t / Math.max(0.1, p.landT)); kneeA = 0.15 + 1.1 * k; kneeB = 0.15 + 0.9 * k; }
+  else if (st === 'push') { kneeA = 0.5 + Math.max(0, Math.sin(p.runPhase)) * 0.4; kneeB = 0.5 + Math.max(0, -Math.sin(p.runPhase)) * 0.4; }
+  else if (st === 'climb') { kneeA = 0.5 + Math.sin(p.climbPhase) * 0.4; kneeB = 0.5 - Math.sin(p.climbPhase) * 0.4; }
+  else if (st === 'swing' || st === 'lasso') { kneeA = 0.35; kneeB = 0.25; }
+
+  // Transição suave entre poses: quando o estado muda (parada, andando, pulando, caindo...),
+  // braços, pernas e corpo vão da pose antiga para a nova em ~0,14 s, em vez de pular de uma vez.
+  {
+    const key = st + '|' + (p.pose || '');
+    const tgt = [legA, legB, armA, armB, bob, lean, hemSway, kneeA, kneeB];
+    const pb = p._pb || (p._pb = { key, out: tgt.slice(), from: null, k: 1, t: t });
+    const dtp = Math.min(0.1, Math.max(0, t - pb.t)); pb.t = t;
+    if (pb.key !== key) { pb.from = pb.out.slice(); pb.key = key; pb.k = 0; }
+    pb.k = Math.min(1, pb.k + dtp / 0.14);
+    const e = pb.k * pb.k * (3 - 2 * pb.k);
+    for (let i = 0; i < tgt.length; i++) pb.out[i] = pb.from && pb.k < 1 ? pb.from[i] + (tgt[i] - pb.from[i]) * e : tgt[i];
+    [legA, legB, armA, armB, bob, lean, hemSway, kneeA, kneeB] = pb.out;
+  }
+  // com os joelhos dobrados a perna "encurta": no chão, o corpo desce junto para os pés não flutuarem
+  const reach = (a, kn) => 9.5 * Math.cos(a) + 9.5 * Math.cos(a - kn);
+  const grounded = p.onGround && st !== 'climb' && st !== 'swing' && st !== 'lasso';
+  const drop = grounded ? Math.max(0, 19 - Math.max(reach(legA, kneeA), reach(legB, kneeB))) : 0;
+
   ctx.save();
-  ctx.translate(Math.round(p.cx), Math.round(p.feet));
+  ctx.translate(p.cx, p.feet);      // sem arredondar: o movimento fica liso em telas de alta resolução
   ctx.scale(f * p.sq.x, p.sq.y);
   ctx.rotate(lean);
+  ctx.translate(0, drop);
 
   const hipY = -19 - bob;
   const shY = -41 - bob + breath * 0.4;
   const headY = -53 - bob + breath * 0.6;
 
   // perna e braço de trás
-  const footB = limb(ctx, -2, hipY, legB, 19, 4.2, C.skinBack, -1);
+  const footB = leg2(ctx, -2, hipY, legB, kneeB, 4.2, C.skinBack);
   ctx.fillStyle = C.skinBack;
-  ctx.beginPath(); ctx.ellipse(footB.x + 2, footB.y - 1, 3.6, 1.8, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(footB.x + 2, footB.y - 1, 3.6, 1.8, footB.tilt, 0, Math.PI * 2); ctx.fill();
   limb(ctx, -3, shY + 2, armB, 15, 3.6, C.skinBack, 1.5);
 
-  // vestido
-  ctx.fillStyle = C.dress;
+  // vestido (com luz em cima e sombra na barra)
+  const dg = ctx.createLinearGradient(0, shY, 0, -9 - bob);
+  dg.addColorStop(0, C.dressLight); dg.addColorStop(0.28, C.dress); dg.addColorStop(1, C.dressDark);
+  ctx.fillStyle = dg;
   ctx.beginPath();
   ctx.moveTo(-6, shY);
   ctx.quadraticCurveTo(0, shY - 2, 6, shY);
@@ -3411,6 +3545,13 @@ function drawLira(ctx, p, t) {
   ctx.quadraticCurveTo(-11 + hemSway * 0.5, -20 - bob, -6.5, -30 - bob);
   ctx.closePath();
   ctx.fill();
+  ctx.strokeStyle = C.outline; ctx.lineWidth = 0.9; ctx.lineJoin = 'round';
+  ctx.stroke();
+  // pregas do vestido, que balançam com a barra
+  ctx.strokeStyle = 'rgba(60,30,100,0.35)'; ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  for (const fx of [-4, 1.5, 6]) { ctx.moveTo(fx * 0.6, -29 - bob); ctx.quadraticCurveTo(fx + hemSway * 0.3, -20 - bob, fx * 1.45 + hemSway * 0.8, -11 - bob); }
+  ctx.stroke();
   // sombra lateral e faixa da cintura
   ctx.fillStyle = C.dressDark;
   ctx.beginPath();
@@ -3445,10 +3586,12 @@ function drawLira(ctx, p, t) {
   ctx.fillStyle = C.dressLight;
   ctx.beginPath(); ctx.ellipse(-4, shY + 2, 3.6, 3.2, 0, 0, Math.PI * 2); ctx.fill();
 
-  // perna da frente
-  const footA = limb(ctx, 2, hipY, legA, 19, 4.4, C.skin, 1);
-  ctx.fillStyle = C.skin;
-  ctx.beginPath(); ctx.ellipse(footA.x + 2.2, footA.y - 1, 3.8, 1.9, 0, 0, Math.PI * 2); ctx.fill();
+  // perna da frente (com sapatilha)
+  const footA = leg2(ctx, 2, hipY, legA, kneeA, 4.4, C.skin);
+  ctx.fillStyle = C.shoe;
+  ctx.beginPath(); ctx.ellipse(footA.x + 2.2, footA.y - 1, 3.9, 2, footA.tilt, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  ctx.beginPath(); ctx.ellipse(footA.x + 2.6, footA.y - 2, 2, 0.7, footA.tilt, 0, Math.PI * 2); ctx.fill();
 
   // braço da frente
   ctx.fillStyle = C.dressLight;
@@ -3465,22 +3608,83 @@ function drawLira(ctx, p, t) {
   ctx.restore();
 }
 
-// Musgo (nome provisório): o camaleão verde que mora no ombro da Lira.
-// Quieto, ele fica enrolado no ombro e só gira o olho. Perto de uma pétala escondida ou de um segredo
-// (p.musgoK, de 0 a 1, calculado pela área), ele se agita: levanta, sacode o rabo, pisca em dourado
-// e vira o olho para o lado do achado (p.musgoDir: 1 = para frente, -1 = para trás).
-const MUSGO = { body: '#5fae4a', dark: '#3d7f33', belly: '#b9e07a', spot: '#8fd06a', gold: '#f2c14e', eye: '#2a2a1e' };
+// Paçoca (nome provisório): a pequena capivara que mora no ombro da Lira (no código ainda se chama "musgo").
+// Quieta, ela fica deitada no ombro, sonolenta. Perto de uma pétala escondida ou de um segredo
+// (p.musgoK, de 0 a 1, calculado pela área), ela se agita: levanta, mexe a orelha e as patinhas, pisca em dourado
+// e olha para o lado do achado (p.musgoDir: 1 = para frente, -1 = para trás).
+const MUSGO = { body: '#a0703f', dark: '#6b4524', belly: '#c99a66', spot: '#c08a55', gold: '#f2c14e', eye: '#2a2a1e' };
 function mixHex(a, b, k) {
   const x = parseInt(a.slice(1), 16), y = parseInt(b.slice(1), 16);
   const c = (sh) => Math.round(((x >> sh) & 255) * (1 - k) + ((y >> sh) & 255) * k);
   return `rgb(${c(16)},${c(8)},${c(0)})`;
 }
-function drawMusgo(ctx, x, y, p, t) {
+function drawCapivara(ctx, x, y, p, t) {
   const k = Math.max(0, Math.min(1, p.musgoK || 0));
   const dir = p.musgoDir || 1;
   const hop = k > 0.05 ? Math.abs(Math.sin(t * (9 + k * 8))) * (0.6 + k * 1.6) : 0;
   const flash = k > 0.05 ? (0.5 + 0.5 * Math.sin(t * (6 + k * 10))) * k * 0.75 : 0;
   const body = mixHex(MUSGO.body, MUSGO.gold, flash), dark = mixHex(MUSGO.dark, '#b8862a', flash);
+  ctx.save();
+  ctx.translate(x, y - hop);
+  ctx.scale(0.95, 0.95);
+  // patinhas curtas segurando o ombro (batem quando agitada)
+  ctx.strokeStyle = dark; ctx.lineCap = 'round'; ctx.lineWidth = 1.2;
+  for (const [lx, ph] of [[-2.6, 0], [-1.2, 1.7], [1.6, 3.1], [2.8, 4.4]]) {
+    const st = Math.sin(t * 18 + ph) * k * 0.7;
+    ctx.beginPath(); ctx.moveTo(lx, 1); ctx.lineTo(lx + st, 3 - k * 0.5); ctx.stroke();
+  }
+  // corpo de barril (levanta um pouco a frente quando agitada)
+  ctx.save(); ctx.rotate(-0.06 - k * 0.2);
+  ctx.fillStyle = body;
+  ctx.beginPath(); ctx.ellipse(-0.4, 0, 4.6, 2.9, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = MUSGO.belly;                     // barriga mais clara
+  ctx.beginPath(); ctx.ellipse(0, 1.5, 3.5, 1.1, 0, 0, Math.PI); ctx.fill();
+  ctx.strokeStyle = mixHex(MUSGO.spot, '#fff0a8', flash); ctx.lineWidth = 0.4;   // pelinhos nas costas
+  for (const sx of [-2.6, -1, 0.6]) { ctx.beginPath(); ctx.moveTo(sx, -2.2); ctx.lineTo(sx + 0.5, -1.4); ctx.stroke(); }
+  // cabeça quadradona de capivara, com focinho largo
+  ctx.fillStyle = body;
+  ctx.beginPath(); ctx.ellipse(3.8, -1.4, 2.2, 1.9, -0.25, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.roundRect ? ctx.roundRect(4.2, -2.6, 3.2, 2.7, 1.1) : ctx.rect(4.2, -2.6, 3.2, 2.7); ctx.fill();
+  ctx.fillStyle = dark;                            // focinho e narina
+  ctx.beginPath(); ctx.ellipse(7, -1.3, 0.6, 1.2, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = MUSGO.eye;
+  ctx.beginPath(); ctx.arc(7.1, -1.8, 0.28, 0, Math.PI * 2); ctx.fill();
+  // orelhinha redonda: mexe quando agitada
+  ctx.fillStyle = dark;
+  ctx.beginPath(); ctx.ellipse(2.6, -3.1 - k * 0.5, 0.8, 0.65, -0.4 + Math.sin(t * 14) * k * 0.5, 0, Math.PI * 2); ctx.fill();
+  // olhinho: quieta, fica sonolenta; agitada, arregala e olha para o achado
+  const look = k > 0.05 ? (dir > 0 ? 0.9 : -0.9) : Math.sin(t * 0.9) * 0.8;
+  ctx.fillStyle = MUSGO.eye;
+  if (k > 0.05) { ctx.beginPath(); ctx.arc(4.6 + look * 0.35, -2, 0.55 + k * 0.15, 0, Math.PI * 2); ctx.fill(); }
+  else { ctx.strokeStyle = MUSGO.eye; ctx.lineWidth = 0.5; ctx.beginPath(); ctx.moveTo(4 + look * 0.2, -2); ctx.lineTo(5.1 + look * 0.2, -2); ctx.stroke(); }
+  // boquinha
+  ctx.strokeStyle = dark; ctx.lineWidth = 0.5;
+  ctx.beginPath(); ctx.moveTo(6.2, -0.1); ctx.quadraticCurveTo(6.7, 0.2, 7.2, -0.2); ctx.stroke();
+  ctx.restore();
+  ctx.restore();
+  // brilhinhos em volta quando o achado está bem perto
+  if (k > 0.35) {
+    ctx.save(); ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < 3; i++) {
+      const a = t * 5 + i * 2.1, r = 6 + Math.sin(t * 7 + i) * 1.5;
+      ctx.fillStyle = `rgba(255,220,120,${(k - 0.35) * 1.3 * (0.5 + 0.5 * Math.sin(t * 9 + i * 2))})`;
+      ctx.beginPath(); ctx.arc(x + 1 + Math.cos(a) * r, y - 2 - hop + Math.sin(a) * r * 0.7, 0.9, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+// Musgo (nome provisório): o camaleão verde que mora no ombro da Lira.
+// Quieto, ele fica enrolado no ombro e só gira o olho. Perto de uma pétala escondida ou de um segredo
+// (p.musgoK, de 0 a 1, calculado pela área), ele se agita: levanta, sacode o rabo, pisca em dourado
+// e vira o olho para o lado do achado (p.musgoDir: 1 = para frente, -1 = para trás).
+const CAMALEAO = { body: '#5fae4a', dark: '#3d7f33', belly: '#b9e07a', spot: '#8fd06a', gold: '#f2c14e', eye: '#2a2a1e' };
+function drawCamaleao(ctx, x, y, p, t) {
+  const k = Math.max(0, Math.min(1, p.musgoK || 0));
+  const dir = p.musgoDir || 1;
+  const hop = k > 0.05 ? Math.abs(Math.sin(t * (9 + k * 8))) * (0.6 + k * 1.6) : 0;
+  const flash = k > 0.05 ? (0.5 + 0.5 * Math.sin(t * (6 + k * 10))) * k * 0.75 : 0;
+  const body = mixHex(CAMALEAO.body, CAMALEAO.gold, flash), dark = mixHex(CAMALEAO.dark, '#b8862a', flash);
   ctx.save();
   ctx.translate(x, y - hop);
   ctx.scale(0.95, 0.95);
@@ -3503,9 +3707,9 @@ function drawMusgo(ctx, x, y, p, t) {
   ctx.save(); ctx.rotate(-0.12 - k * 0.22);
   ctx.fillStyle = body;
   ctx.beginPath(); ctx.ellipse(0, 0, 4.3, 2.7, 0, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = MUSGO.belly;                     // barriga clara
+  ctx.fillStyle = CAMALEAO.belly;                     // barriga clara
   ctx.beginPath(); ctx.ellipse(0.4, 1.4, 3.3, 1.1, 0, 0, Math.PI); ctx.fill();
-  ctx.fillStyle = mixHex(MUSGO.spot, '#fff0a8', flash);   // pintinhas nas costas
+  ctx.fillStyle = mixHex(CAMALEAO.spot, '#fff0a8', flash);   // pintinhas nas costas
   for (const [sx, sy] of [[-2, -1.2], [0, -1.8], [2, -1.3]]) { ctx.beginPath(); ctx.arc(sx, sy, 0.55, 0, Math.PI * 2); ctx.fill(); }
   // cabeça com crista em forma de folha
   ctx.fillStyle = body;
@@ -3514,9 +3718,9 @@ function drawMusgo(ctx, x, y, p, t) {
   ctx.beginPath(); ctx.moveTo(2.6, -2.2); ctx.quadraticCurveTo(3.6, -4.9 - k * 0.8, 5.6, -3.4); ctx.quadraticCurveTo(4.4, -2.9, 2.6, -2.2); ctx.fill();
   // olho de torreta: gira devagar; agitado, aponta para o achado
   const look = k > 0.05 ? (dir > 0 ? 0.9 : -0.9) : Math.sin(t * 0.9) * 0.8;
-  ctx.fillStyle = mixHex(MUSGO.spot, MUSGO.body, 0.4);
+  ctx.fillStyle = mixHex(CAMALEAO.spot, CAMALEAO.body, 0.4);
   ctx.beginPath(); ctx.arc(4.8, -1.3, 1.45 + k * 0.25, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = MUSGO.eye;
+  ctx.fillStyle = CAMALEAO.eye;
   ctx.beginPath(); ctx.arc(4.8 + look * 0.6, -1.4 - k * 0.2, 0.6, 0, Math.PI * 2); ctx.fill();
   // boquinha
   ctx.strokeStyle = dark; ctx.lineWidth = 0.5;
@@ -3535,6 +3739,12 @@ function drawMusgo(ctx, x, y, p, t) {
   }
 }
 
+// bichinho do ombro: 'capivara' (padrão) ou 'camaleao'. Configurações > Personalização
+const Bichinho = { tipo: 'capivara' };
+function drawMusgo(ctx, x, y, p, t) {
+  (Bichinho.tipo === 'camaleao' ? drawCamaleao : drawCapivara)(ctx, x, y, p, t);
+}
+
 function drawHead(ctx, x, y, p, t) {
   // depois do corte o cabelo fica castanho (a franja e o topo da cabeça também)
   const HC = p.hair?.short ? { hair: '#8a5730', hairDark: '#6e4224', hairLight: '#b07c4c' } : C;
@@ -3543,9 +3753,17 @@ function drawHead(ctx, x, y, p, t) {
   ctx.beginPath(); ctx.ellipse(x - 3, y + 0.5, 11, 11.5, 0, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = HC.hair;
   ctx.beginPath(); ctx.ellipse(x - 2, y - 1, 11, 11, 0, 0, Math.PI * 2); ctx.fill();
+  // contorno da cabeça (separa a Lira do cenário)
+  ctx.strokeStyle = C.outline; ctx.lineWidth = 0.9;
+  ctx.beginPath(); ctx.ellipse(x - 2, y - 1, 11, 11, 0, 0, Math.PI * 2); ctx.stroke();
   // rosto
   ctx.fillStyle = C.skin;
   ctx.beginPath(); ctx.ellipse(x + 2.6, y + 2, 8.6, 9, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(150,80,60,0.45)'; ctx.lineWidth = 0.8;
+  ctx.beginPath(); ctx.ellipse(x + 2.6, y + 2, 8.6, 9, 0, -0.9, 1.6); ctx.stroke();
+  // sombra suave do cabelo na testa
+  ctx.fillStyle = 'rgba(200,120,80,0.18)';
+  ctx.beginPath(); ctx.ellipse(x + 3, y - 3.2, 7.5, 2.4, 0, 0, Math.PI * 2); ctx.fill();
   // franja
   ctx.fillStyle = HC.hair;
   ctx.beginPath();
@@ -3557,6 +3775,9 @@ function drawHead(ctx, x, y, p, t) {
   ctx.fill();
   ctx.strokeStyle = HC.hairLight; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.arc(x - 1, y - 2, 8.5, -2.6, -1.4); ctx.stroke();
+  // reflexo brilhante no alto da cabeça
+  ctx.strokeStyle = 'rgba(255,250,215,0.75)'; ctx.lineWidth = 1.6; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.arc(x - 2.5, y - 1, 9.2, -2.35, -1.75); ctx.stroke();
 
   // olho: de perfil só aparece UM olho, como em todos os outros personagens do jogo.
   // O "olho a mais" que aparecia era o olho de trás (desenhado ao lado do da frente, em perspectiva):
@@ -3568,9 +3789,17 @@ function drawHead(ctx, x, y, p, t) {
   ctx.fillStyle = C.eye;
   ctx.beginPath(); ctx.ellipse(x + 5.8, y + 1.5, 2.2, eh, 0, 0, Math.PI * 2); ctx.fill();
   if (blink === 1) {
-    ctx.fillStyle = 'rgba(255,255,255,0.9)';
-    ctx.beginPath(); ctx.arc(x + 6.5, y + 1.5 - eh * 0.55, 0.65, 0, Math.PI * 2); ctx.fill();
+    // íris lilás embaixo e dois brilhos: o olhar fica vivo mesmo pequeno na tela
+    ctx.fillStyle = C.iris;
+    ctx.beginPath(); ctx.ellipse(x + 5.9, y + 1.5 + eh * 0.3, 1.55, eh * 0.55, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+    ctx.beginPath(); ctx.arc(x + 6.5, y + 1.5 - eh * 0.45, 0.75, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.beginPath(); ctx.arc(x + 5.3, y + 1.5 + eh * 0.5, 0.4, 0, Math.PI * 2); ctx.fill();
   }
+  // cílios
+  ctx.strokeStyle = C.eye; ctx.lineWidth = 0.8; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x + 7.6, y + 1.5 - eh * 0.75); ctx.lineTo(x + 8.9, y + 0.2 - eh * 0.75); ctx.stroke();
   // sobrancelhas
   ctx.strokeStyle = '#b7792c'; ctx.lineWidth = 0.9;
   const by = surprised ? -3.6 : -2.6;
@@ -3609,7 +3838,7 @@ function drawHead(ctx, x, y, p, t) {
   }
 }
 
-return { get drawLira() { return drawLira; } };
+return { get drawLira() { return drawLira; }, get Bichinho() { return Bichinho; } };
 })();
 
 // ===== js/game/player.js =====
@@ -4097,12 +4326,43 @@ class Player {
       ctx.beginPath(); ctx.ellipse(this.cx, this.y + 28, 14 + k * 70, 8 + k * 34, 0, 0, Math.PI * 2); ctx.stroke();
       ctx.restore();
     }
+    this.drawContactShadow(ctx, area);
     const rope = this.hair.short && (this.game.state?.flag('corda') || this.ropeOn);
     this.hair.draw(ctx, this.glowLevel, this.time, m);
     if (rope && !this.ropeOn) this.drawRope(ctx);      // rolo de corda no quadril, atrás do corpo
     if (this.hair.short) this.drawBodyGlow(ctx, m);   // depois do corte quem brilha é a Lira
     drawLira(ctx, this, this.time);
     if (rope && this.ropeOn) this.drawRope(ctx);       // corda esticada até o gancho, na frente
+  }
+
+  // sombra no chão logo abaixo dos pés: no ar ela encolhe e clareia, e mostra onde a Lira vai cair
+  drawContactShadow(ctx, area) {
+    if (!area?.solids || this.anim.state === 'climb') return;
+    const x = this.cx, fy = this.feet;
+    let gy = null;
+    if (this.onGround) gy = fy;
+    else {
+      for (const s of area.solids) {
+        if (s.pushable && s === this.pushRock) continue;
+        if (x < s.x || x > s.x + s.w || s.y < fy - 2 || s.y > fy + 260) continue;
+        if (gy === null || s.y < gy) gy = s.y;
+      }
+      for (const r of area.ramps || []) {
+        const a = Math.min(r.x1, r.x2), b = Math.max(r.x1, r.x2);
+        if (x < a || x > b) continue;
+        const ry = r.y1 + (r.y2 - r.y1) * ((x - r.x1) / (r.x2 - r.x1 || 1));
+        if (ry >= fy - 2 && ry < fy + 260 && (gy === null || ry < gy)) gy = ry;
+      }
+    }
+    if (gy === null) return;
+    const h = Math.max(0, gy - fy), k = Math.max(0, 1 - h / 260);
+    if (k <= 0.02) return;
+    ctx.save();
+    ctx.fillStyle = `rgba(20,10,30,${0.13 * k})`;
+    ctx.beginPath(); ctx.ellipse(x, gy, 14 * (0.5 + 0.5 * k), 3.6 * (0.5 + 0.5 * k), 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = `rgba(20,10,30,${0.16 * k})`;
+    ctx.beginPath(); ctx.ellipse(x, gy, 8 * (0.5 + 0.5 * k), 2.1 * (0.5 + 0.5 * k), 0, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
   }
 
   // brilho dourado em volta da Lira (depois do corte a magia vem dela, não do cabelo)
@@ -4345,7 +4605,11 @@ function drawForest(ctx, x, y, w, h, pan, t, opt = {}) {
   sg.addColorStop(0.15, 'rgba(255,236,180,0.9)');
   sg.addColorStop(1, 'rgba(255,214,150,0)');
   ctx.fillStyle = sg;
-  ctx.fillRect(x, y, w, h);
+  {
+    const R = 90 * s, x0 = Math.max(x, sunX - R), y0 = Math.max(y, sunY - R);
+    const x1 = Math.min(x + w, sunX + R), y1 = Math.min(y + h, sunY + R);
+    if (x1 > x0 && y1 > y0) ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+  }
 
   // nuvens
   ctx.fillStyle = 'rgba(255,250,240,0.75)';
@@ -4562,11 +4826,13 @@ function drawPerson(ctx, n, t) {
   const bob = n.dance ? Math.abs(Math.sin(t * 6.9 + n.x)) * 3 : n.moving ? Math.abs(Math.cos(n.walkPh)) * 1.5 : Math.sin(t * 2) * 0.5;
   const talkBob = n.talking ? Math.sin(t * 9) * 0.8 : 0;
   ctx.save();
-  ctx.translate(Math.round(n.x), Math.round(n.y));
+  ctx.translate(n.x, n.y);
   ctx.scale(f * s, s);
-  // sombra
-  ctx.fillStyle = 'rgba(20,10,30,0.18)';
-  ctx.beginPath(); ctx.ellipse(0, 0, 13, 3, 0, 0, Math.PI * 2); ctx.fill();
+  // sombra de contato (macia, mais escura no centro)
+  ctx.fillStyle = 'rgba(20,10,30,0.12)';
+  ctx.beginPath(); ctx.ellipse(0, 0, 15, 3.6, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(20,10,30,0.16)';
+  ctx.beginPath(); ctx.ellipse(0, 0, 9, 2.2, 0, 0, Math.PI * 2); ctx.fill();
   const hip = -26 - bob, sh = -52 - bob, head = -64 - bob + talkBob;
   // capa atrás
   if (L.cape) {
@@ -4575,7 +4841,13 @@ function drawPerson(ctx, n, t) {
   }
   // pernas
   ctx.strokeStyle = L.legs || '#3a2e2a'; ctx.lineWidth = 5; ctx.lineCap = 'round';
-  const leg = (a, x0) => { ctx.beginPath(); ctx.moveTo(x0, hip); ctx.lineTo(x0 + Math.sin(a) * 13, hip + Math.cos(a) * 25); ctx.stroke(); };
+  ctx.lineJoin = 'round';
+  // joelho: dobra um pouco quando a perna vai para trás no passo
+  const leg = (a, x0) => {
+    const kn = n.moving ? Math.max(0, -a) * 0.9 : 0;
+    const kx = x0 + Math.sin(a) * 6.5, ky = hip + Math.cos(a) * 12.5;
+    ctx.beginPath(); ctx.moveTo(x0, hip); ctx.lineTo(kx, ky); ctx.lineTo(x0 + Math.sin(a) * 13 - kn * 2, hip + Math.cos(a) * 25); ctx.stroke();
+  };
   leg(-walk * 0.5, -2); leg(walk * 0.5, 2);
   ctx.fillStyle = '#2e2420';
   ctx.beginPath(); ctx.ellipse(2 + Math.sin(walk * 0.5) * 13 + 2, -1, 4.5, 2.2, 0, 0, Math.PI * 2); ctx.fill();
@@ -4591,6 +4863,13 @@ function drawPerson(ctx, n, t) {
   else ctx.fillRect(-7.5, hip - 4, 15, 9);
   ctx.fillStyle = L.top;
   roundRect(ctx, -8.5, sh, 17, hip - sh + 2, 5); ctx.fill();
+  // volume da roupa: lado de trás na sombra, frente com luz
+  ctx.fillStyle = 'rgba(20,10,40,0.16)';
+  roundRect(ctx, -8.5, sh, 7, hip - sh + 2, 4); ctx.fill();
+  ctx.fillStyle = 'rgba(255,245,230,0.12)';
+  roundRect(ctx, 3, sh + 2, 4, hip - sh - 4, 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(40,20,40,0.35)'; ctx.lineWidth = 0.8;
+  roundRect(ctx, -8.5, sh, 17, hip - sh + 2, 5); ctx.stroke();
   if (L.belt) { ctx.fillStyle = L.belt; ctx.fillRect(-8.5, hip - 5, 17, 3); }
   if (L.apron) { ctx.fillStyle = L.apron; roundRect(ctx, -2, sh + 10, 11, (L.skirt ? -8 : hip + 4) - sh - 10, 3); ctx.fill(); }
   if (L.armor) {
@@ -4617,6 +4896,7 @@ function drawPerson(ctx, n, t) {
   const blink = Math.sin(t * 1.3 + n.x) > 0.985 ? 0.2 : 1;
   ctx.fillStyle = '#2e2443';
   ctx.beginPath(); ctx.ellipse(5.5, head - 0.5, 1.4, 1.9 * blink, 0, 0, Math.PI * 2); ctx.fill();
+  if (blink === 1) { ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.beginPath(); ctx.arc(5.9, head - 1.3, 0.5, 0, Math.PI * 2); ctx.fill(); }
   ctx.fillStyle = 'rgba(220,110,100,0.35)'; ctx.beginPath(); ctx.arc(5, head + 3.5, 2, 0, Math.PI * 2); ctx.fill();
   if (!L.beard) {
     ctx.strokeStyle = '#6a3a3a'; ctx.lineWidth = 1;
@@ -4718,11 +4998,183 @@ const { Player, MOVE } = __m["js/game/player.js"];
 const { moveBody } = __m["js/engine/physics.js"];
 const { Particles } = __m["js/engine/animation.js"];
 const { drawForest, deerX, forestCenter } = __m["js/game/render/forest.js"];
-const { roundRect } = __m["js/engine/util.js"];
+const { roundRect, mulberry32 } = __m["js/engine/util.js"];
 const { Quests } = __m["js/game/quests.js"];
 const { NPC } = __m["js/game/npc.js"];
 
 let MAGIC_LIGHT = null;
+
+// ---------- Acabamento do cenário ----------
+// Depois que o cenário fixo de um pedaço é desenhado, ele ganha (uma vez só, sem custo por quadro):
+//  - luz nas bordas de cima das formas recortadas contra o céu (o sol batendo no topo),
+//  - sombra suave nas bordas de baixo (plataformas e beirais ganham volume),
+//  - profundidade: o que fica abaixo do chão escurece aos poucos, como terra e pedra de verdade,
+//  - uma textura pintada bem leve, para tirar a cara de "formas chapadas",
+//  - uma sombra macia atrás de tudo, que descola o cenário do fundo.
+// Cada região tem seu tom, mas todas seguem as mesmas regras, para o jogo ter uma cara só.
+const LOOK = {
+  torre:     { lightmap: 'rgba(46,20,44,0.34)', rim: 'rgba(255,226,170,0.32)', under: 'rgba(60,24,40,0.28)', top: 'rgba(255,214,160,0.10)', deep: 'rgba(40,16,36,0.30)', ground: 900, grain: 0.052, back: 0 },
+  sotao:     { lightmap: 'rgba(46,20,44,0.30)', rim: 'rgba(255,226,170,0.30)', under: 'rgba(50,22,36,0.30)', top: 'rgba(255,214,160,0.08)', deep: 'rgba(30,14,30,0.30)', ground: 380, grain: 0.052, back: 0 },
+  floresta:  { rim: 'rgba(255,244,190,0.55)', under: 'rgba(28,40,30,0.30)', top: 'rgba(255,236,180,0.06)', deep: 'rgba(30,18,22,0.55)', ground: 1200, grain: 0.045, back: 0.28 },
+  tutorial:  { rim: 'rgba(255,244,190,0.55)', under: 'rgba(28,40,30,0.30)', top: 'rgba(255,236,180,0.06)', deep: 'rgba(30,18,22,0.55)', ground: 600, grain: 0.045, back: 0.28 },
+  reino:     { rim: 'rgba(255,232,190,0.50)', under: 'rgba(54,36,60,0.30)', top: 'rgba(255,220,170,0.06)', deep: 'rgba(36,22,40,0.50)', ground: 1200, grain: 0.045, back: 0.26 },
+  castelo:   { rim: 'rgba(255,232,190,0.45)', under: 'rgba(40,30,60,0.32)', top: 'rgba(255,220,170,0.05)', deep: 'rgba(24,18,40,0.50)', ground: 1200, grain: 0.045, back: 0.26 },
+  festival:  { rim: 'rgba(255,206,130,0.40)', under: 'rgba(10,6,24,0.36)', top: 'rgba(255,190,110,0.05)', deep: 'rgba(8,6,22,0.55)', ground: 1200, grain: 0.045, back: 0.32 },
+  minas:     { rim: 'rgba(180,210,255,0.22)', under: 'rgba(6,4,14,0.40)', top: 'rgba(160,190,255,0.04)', deep: 'rgba(6,4,14,0.55)', ground: 1000, grain: 0.060, back: 0.30 },
+  santuario: { rim: 'rgba(220,214,255,0.32)', under: 'rgba(10,6,24,0.36)', top: 'rgba(200,190,255,0.05)', deep: 'rgba(10,6,24,0.50)', ground: 1000, grain: 0.052, back: 0.30 },
+  lago:      { rim: 'rgba(255,230,190,0.45)', under: 'rgba(30,26,60,0.30)', top: 'rgba(255,220,170,0.05)', deep: 'rgba(20,18,44,0.45)', ground: 900, grain: 0.045, back: 0.24 },
+};
+let GRAIN = null;
+const SCR = [null, null];
+function scratch(i, w, h) {
+  let c = SCR[i];
+  if (!c) c = SCR[i] = document.createElement('canvas');
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  return c;
+}
+// textura pintada: manchas suaves claras e escuras, sem padrão repetitivo visível
+function grainTile() {
+  if (GRAIN) return GRAIN;
+  const T = 256, rnd = mulberry32(4242);
+  GRAIN = document.createElement('canvas'); GRAIN.width = GRAIN.height = T;
+  const g = GRAIN.getContext('2d');
+  g.imageSmoothingEnabled = true;
+  for (const [N, a] of [[12, 1], [32, 0.55]]) {
+    const small = document.createElement('canvas'); small.width = small.height = N;
+    const s = small.getContext('2d');
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      const v = rnd();
+      s.fillStyle = v < 0.5 ? `rgba(40,20,36,${(0.5 - v) * 1.2})` : `rgba(255,246,220,${(v - 0.5) * 1.0})`;
+      s.fillRect(x, y, 1, 1);
+    }
+    // repete as bordas para a textura emendar sem costura
+    g.globalAlpha = a;
+    for (const ox of [-1, 0, 1]) for (const oy of [-1, 0, 1]) g.drawImage(small, ox * T, oy * T, T, T);
+  }
+  g.globalAlpha = 1;
+  return GRAIN;
+}
+function* finishScenery(c, res, area, top, left) {
+  const L = LOOK[area.id];
+  if (!L || !c.width || !c.height) return;
+  const w = c.width, h = c.height, g = c.getContext('2d');
+  g.save();
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.globalAlpha = 1;
+  const edge = (shift, color, cut) => {
+    const t = scratch(0, w, h), tg = t.getContext('2d');
+    tg.setTransform(1, 0, 0, 1, 0, 0);
+    tg.globalCompositeOperation = 'copy'; tg.globalAlpha = 1;
+    tg.drawImage(c, 0, 0);
+    tg.globalCompositeOperation = 'destination-out';
+    tg.drawImage(c, 0, shift);
+    if (shift > 0) tg.clearRect(0, 0, w, cut); else tg.clearRect(0, h - cut, w, cut);   // borda do pedaço não é borda de verdade
+    tg.globalCompositeOperation = 'source-in';
+    tg.fillStyle = color; tg.fillRect(0, 0, w, h);
+    g.globalCompositeOperation = 'source-atop';
+    g.drawImage(t, 0, 0);
+  };
+  const r = res;
+  yield;
+  // luz nas bordas de cima (o sol batendo no topo das formas)
+  edge(Math.max(1, Math.round(2.2 * r)), L.rim, Math.round(6 * r));
+  yield;
+  // sombra nas bordas de baixo
+  edge(-Math.max(2, Math.round(4 * r)), L.under, Math.round(8 * r));
+  yield;
+  // profundidade: claro no alto, escurecendo abaixo do chão
+  g.globalCompositeOperation = 'source-atop';
+  const gy = (L.ground - top) * r;
+  const gr = g.createLinearGradient(0, gy - 600 * r, 0, gy + 320 * r);
+  gr.addColorStop(0, L.top); gr.addColorStop(0.6, 'rgba(0,0,0,0)'); gr.addColorStop(0.68, 'rgba(0,0,0,0)'); gr.addColorStop(1, L.deep);
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  // interiores: luz "assada" na parede. Longe das velas e janelas a parede fica na penumbra,
+  // perto delas fica clara: o quarto ganha profundidade sem nenhum custo durante o jogo.
+  if (L.lightmap) {
+    const D = 8, sw = Math.ceil(w / D), sh = Math.ceil(h / D);
+    const s = scratch(1, sw, sh), sg = s.getContext('2d');
+    sg.setTransform(1, 0, 0, 1, 0, 0);
+    sg.globalCompositeOperation = 'copy'; sg.globalAlpha = 1;
+    sg.fillStyle = L.lightmap; sg.fillRect(0, 0, sw, sh);
+    sg.globalCompositeOperation = 'destination-out';
+    const k = r / D;
+    const light = (x, y, rad, a) => {
+      const sx = (x - left) * k, sy = (y - top) * k, rr = rad * k;
+      const rg = sg.createRadialGradient(sx, sy, 0, sx, sy, rr);
+      rg.addColorStop(0, `rgba(0,0,0,${a})`); rg.addColorStop(0.5, `rgba(0,0,0,${a * 0.55})`); rg.addColorStop(1, 'rgba(0,0,0,0)');
+      sg.fillStyle = rg; sg.fillRect(sx - rr, sy - rr, rr * 2, rr * 2);
+    };
+    for (const gl of area.glows || []) light(gl.x, gl.y, Math.max(260, gl.r * 3.2), 0.95);
+    for (const wd of area.windows || []) light(wd.x + wd.w / 2, wd.y + wd.h * 0.6, Math.max(wd.w, wd.h) * 2.2, 1);
+    for (const sh2 of area.shafts || []) light(sh2.x2, sh2.y2, 260, 0.7);
+    g.globalCompositeOperation = 'source-atop';
+    g.imageSmoothingEnabled = true;
+    g.drawImage(s, 0, 0, sw, sh, 0, 0, sw * D, sh * D);
+  }
+  yield;
+  // textura pintada
+  if (L.grain) {
+    // a textura segue as coordenadas do mundo, para emendar entre um pedaço e outro
+    const tile = grainTile(), T = tile.width, ox = -((left * r) % T), oy = -((top * r) % T);
+    g.globalAlpha = L.grain;
+    g.translate(ox, oy);
+    g.fillStyle = g.createPattern(tile, 'repeat');
+    g.fillRect(-ox, -oy, w, h);
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.globalAlpha = 1;
+  }
+  yield;
+  // sombra macia atrás das formas, sobre o céu do fundo (reduzir e ampliar desfoca de graça)
+  if (L.back) {
+    const D = 6, sw = Math.max(1, Math.ceil(w / D)), sh = Math.max(1, Math.ceil(h / D));
+    const s = scratch(1, sw, sh), sg = s.getContext('2d');
+    sg.setTransform(1, 0, 0, 1, 0, 0);
+    sg.globalCompositeOperation = 'copy'; sg.globalAlpha = 1;
+    sg.drawImage(c, 0, 0, sw, sh);
+    sg.globalCompositeOperation = 'source-in';
+    sg.fillStyle = 'rgb(16,10,26)'; sg.fillRect(0, 0, sw, sh);
+    g.globalCompositeOperation = 'destination-over';
+    g.globalAlpha = L.back;
+    g.imageSmoothingEnabled = true;
+    g.drawImage(s, 0, 0, sw, sh, 0, Math.round(5 * r), sw * D, sh * D);
+    g.globalAlpha = 1;
+  }
+  g.restore();
+}
+
+// ---------- Imagens prontas para os efeitos de tela (feitas uma vez, reaproveitadas a cada quadro) ----------
+let HOLE = null, WARM = null;
+const GRADE = new Map();
+function holeSprite() {
+  if (HOLE) return HOLE;
+  HOLE = document.createElement('canvas'); HOLE.width = HOLE.height = 128;
+  const g = HOLE.getContext('2d'), rg = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  rg.addColorStop(0, 'rgba(0,0,0,1)'); rg.addColorStop(0.55, 'rgba(0,0,0,0.6)'); rg.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = rg; g.fillRect(0, 0, 128, 128);
+  return HOLE;
+}
+function warmSprite() {
+  if (WARM) return WARM;
+  WARM = document.createElement('canvas'); WARM.width = WARM.height = 96;
+  const g = WARM.getContext('2d'), rg = g.createRadialGradient(48, 48, 0, 48, 48, 48);
+  rg.addColorStop(0, 'rgba(255,200,110,0.16)'); rg.addColorStop(1, 'rgba(255,190,100,0)');
+  g.fillStyle = rg; g.fillRect(0, 0, 96, 96);
+  return WARM;
+}
+// vinheta: o degradê é criado uma vez por largura de tela, e o miolo (sempre transparente) não é pintado
+function drawVignette(ctx, W, H) {
+  let vg = GRADE.get(W);
+  if (!vg) {
+    vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.45, W / 2, H / 2, H * 0.95);
+    vg.addColorStop(0, 'rgba(30,14,40,0)');
+    vg.addColorStop(1, 'rgba(30,14,40,0.38)');
+    GRADE.set(W, vg);
+  }
+  const r = Math.floor(H * 0.45 * 0.7), x0 = W / 2 - r, y0 = H / 2 - r;
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, W, y0); ctx.fillRect(0, H - y0, W, y0);
+  ctx.fillRect(0, y0, x0, H - 2 * y0); ctx.fillRect(W - x0, y0, x0, H - 2 * y0);
+}
 
 const NO_INPUT = { left: false, right: false, run: false, jumpHit: false, jumpHeld: false, up: false, down: false, upHit: false, light: false, hairHit: false };
 
@@ -4817,7 +5269,7 @@ class Area {
   }
   zone(name, test) { this.zones.push({ name, test }); }
 
-  // Musgo, o camaleão do ombro: se agita perto de pétalas ainda não pegas e de segredos ainda não descobertos.
+  // Paçoca, a capivara do ombro: se agita perto de pétalas ainda não pegas e de segredos ainda não descobertos.
   // Segredos: lugares escondidos do jogo, cada um até a Lira descobrir (o mesmo estado salvo que a área já usa).
   static MUSGO_SEGREDOS = {
     floresta: [{ x: 5850, y: 1080, ate: 'mina-aberta' }],                 // passagem misteriosa para as Minas
@@ -5227,6 +5679,7 @@ class Area {
     const x = c.getContext('2d');
     x.scale(res, res);
     this.drawStatic(x);
+    for (const _ of finishScenery(c, res, this, 0, 0)) { /* tudo de uma vez ao entrar */ }
     return c;
   }
 
@@ -5318,7 +5771,10 @@ class Area {
       } else {
         ctx.strokeStyle = '#4b4550'; ctx.lineWidth = 3;
         ctx.beginPath(); ctx.moveTo(h.x, h.y - 14); ctx.lineTo(h.x, h.y - 6); ctx.stroke();
-        if (on) { ctx.shadowColor = 'rgba(255,214,120,0.95)'; ctx.shadowBlur = 12 + pulse * 8; }
+        if (on) {
+          ctx.strokeStyle = `rgba(255,214,120,${0.22 + pulse * 0.12})`; ctx.lineWidth = 10 + pulse * 4;
+          ctx.beginPath(); ctx.arc(h.x, h.y, 7, 0, Math.PI * 2); ctx.stroke();
+        }
         ctx.strokeStyle = on ? '#f2c14e' : '#6c6470'; ctx.lineWidth = 3.2;
         ctx.beginPath(); ctx.arc(h.x, h.y, 7, 0, Math.PI * 2); ctx.stroke();
       }
@@ -5410,6 +5866,7 @@ class Area {
     ctx.save();
     cam.apply(ctx);
     this.drawWindows(ctx);
+    this.manageChunks();
     this.drawStaticLayer(ctx);
     this.drawBack?.(ctx);
     if (this.extraBack) for (const f of this.extraBack) f(ctx);
@@ -5432,6 +5889,7 @@ class Area {
     this.fx.draw(ctx);
     this.drawFront?.(ctx);
     if (this.extraFront) for (const f of this.extraFront) f(ctx);
+    this.game.guia?.draw(ctx, this);   // seta da missão principal
     this.drawShafts(ctx);
     if (!this.game.ui.dialogOpen && !v) {
       const o = this.focusObj;
@@ -5483,6 +5941,57 @@ class Area {
 
   drawStaticLayer(ctx) { ctx.drawImage(this.static, 0, 0, this.width, this.height); }
 
+  // ---------- Cenário fixo em pedaços ----------
+  // Cada pedaço do cenário é desenhado quando chega perto da câmera e descartado quando fica longe.
+  // Antes todos eram desenhados ao entrar na área e ficavam na memória: a entrada demorava mais,
+  // o celular gastava muita memória e, para caber, a nitidez era limitada (o cenário ficava borrado).
+  initChunks(size, top) {
+    this.chunkRes = Math.min(2, Math.max(1, this.game.pixelScale || 1));
+    this.chunkSize = size; this.chunkTop = top;
+    this.chunks = [];
+    for (let x = 0; x < this.width; x += size) this.chunks.push({ x, c: null });
+    return null;
+  }
+  // começa um pedaço: desenha o cenário e prepara o acabamento, que roda em etapas (uma por quadro)
+  startChunk(ch) {
+    const S = this.chunkSize, Y = this.chunkTop, res = this.chunkRes, M = 2;   // M: 2 px a mais, para não aparecer costura entre pedaços
+    const c = document.createElement('canvas');
+    c.width = Math.ceil((S + M) * res); c.height = Math.ceil((this.height - Y) * res);
+    const g = c.getContext('2d');
+    g.scale(res, res); g.translate(-ch.x, -Y);
+    g.beginPath(); g.rect(ch.x, Y, S + M, this.height - Y); g.clip();
+    this.drawStatic(g, ch.x, ch.x + S + M);
+    ch.pend = c;
+    ch.job = finishScenery(c, res, this, Y, ch.x);
+  }
+  stepChunk(ch) {
+    if (ch.job.next().done) { ch.c = ch.pend; ch.pend = ch.job = null; }
+  }
+  chunkCanvas(ch) {
+    if (!ch.c) {
+      if (!ch.job) this.startChunk(ch);
+      while (!ch.c) this.stepChunk(ch);
+    }
+    return ch.c;
+  }
+  drawChunks(ctx, L, R) {
+    const S = this.chunkSize, Y = this.chunkTop;
+    for (const ch of this.chunks) if (!(ch.x > R || ch.x + S < L)) ctx.drawImage(this.chunkCanvas(ch), ch.x, Y, S + 2, this.height - Y);
+  }
+  // uma vez por quadro: prepara (no máximo) um pedaço que está para aparecer e libera os que ficaram longe
+  manageChunks() {
+    if (!this.chunkSize || !this.chunks?.length) return;
+    const cam = this.game.camera, S = this.chunkSize, L = cam.left, R = cam.right;
+    let made = false;
+    for (const ch of this.chunks) {
+      const far = ch.x > R + S * 1.8 || ch.x + S < L - S * 1.8;
+      if (!ch.c) {
+        if (far && ch.job) { ch.pend.width = ch.pend.height = 0; ch.pend = ch.job = null; }
+        else if (!made && !(ch.x > R + S * 0.9 || ch.x + S < L - S * 0.9)) { if (ch.job) this.stepChunk(ch); else this.startChunk(ch); made = true; }
+      } else if (far) { ch.c.width = ch.c.height = 0; ch.c = null; }
+    }
+  }
+
   // luz dourada suave que a magia dos cabelos joga no cenário em volta
   drawMagicLight(ctx) {
     const p = this.player, m = p?.magic || 0;
@@ -5506,47 +6015,44 @@ class Area {
     const W = this.game.view.w, H = 540;
     const dk = this.darkAmt ?? (this.dark ? 1 : 0);
     if (dk > 0.01) this.drawDarkness(ctx, dk);
-    const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.45, W / 2, H / 2, H * 0.95);
-    vg.addColorStop(0, 'rgba(30,14,40,0)');
-    vg.addColorStop(1, 'rgba(30,14,40,0.38)');
-    ctx.fillStyle = vg;
-    ctx.fillRect(0, 0, W, H);
+    drawVignette(ctx, W, H);
   }
 
+  // A escuridão é uma máscara em meia resolução (fica macia ao ampliar) com "furos" de luz
+  // desenhados a partir de uma imagem pronta, em vez de criar vários degradês por quadro.
   drawDarkness(ctx, amt = 1) {
-    const W = this.game.view.w, H = 540, cam = this.game.camera, p = this.player;
-    if (!this.mask || this.mask.width !== W) {
+    const W = this.game.view.w, H = 540, cam = this.game.camera, p = this.player, MS = 0.5;
+    const mw = Math.ceil(W * MS), mh = Math.ceil(H * MS);
+    if (!this.mask || this.mask.width !== mw) {
       this.mask = document.createElement('canvas');
-      this.mask.width = W; this.mask.height = H;
+      this.mask.width = mw; this.mask.height = mh;
     }
-    const m = this.mask.getContext('2d');
-    m.globalCompositeOperation = 'source-over';
-    m.clearRect(0, 0, W, H);
+    const m = this.mask.getContext('2d'), hs = holeSprite();
+    m.setTransform(1, 0, 0, 1, 0, 0);
+    m.globalCompositeOperation = 'copy';
+    m.globalAlpha = 1;
     m.fillStyle = `rgba(12,8,26,${0.9 * amt})`;
-    m.fillRect(0, 0, W, H);
+    m.fillRect(0, 0, mw, mh);
     m.globalCompositeOperation = 'destination-out';
+    m.setTransform(MS, 0, 0, MS, 0, 0);
     const hole = (wx, wy, r, a = 1) => {
       const s = cam.toScreen(wx, wy), rr = r * cam.zoom;
-      const g = m.createRadialGradient(s.x, s.y, 0, s.x, s.y, rr);
-      g.addColorStop(0, `rgba(0,0,0,${a})`);
-      g.addColorStop(0.55, `rgba(0,0,0,${a * 0.6})`);
-      g.addColorStop(1, 'rgba(0,0,0,0)');
-      m.fillStyle = g;
-      m.fillRect(s.x - rr, s.y - rr, rr * 2, rr * 2);
+      if (s.x + rr < 0 || s.x - rr > W || s.y + rr < 0 || s.y - rr > H) return;
+      m.globalAlpha = Math.min(1, a);
+      m.drawImage(hs, s.x - rr, s.y - rr, rr * 2, rr * 2);
     };
     const gl = p.glowLevel;
     hole(p.cx, p.y + 6, 150 + gl * 50 + (p.lume ? 90 : 0), 1);
     const pts = p.hair.visiblePts;
     for (let i = 6; i < pts.length; i += 6) hole(pts[i].x, pts[i].y, 70 + gl * 20, 0.7);
     for (const l of this.darkLights || []) hole(l.x, l.y, l.r * (0.95 + Math.sin(this.t * 2 + l.x) * 0.05), l.a ?? 0.85);
+    m.globalAlpha = 1;
     ctx.drawImage(this.mask, 0, 0, W, H);
     // brilho quente por cima
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     const s = cam.toScreen(p.cx, p.y + 10);
-    const g = ctx.createRadialGradient(s.x, s.y, 0, s.x, s.y, 160);
-    g.addColorStop(0, 'rgba(255,200,110,0.16)'); g.addColorStop(1, 'rgba(255,190,100,0)');
-    ctx.fillStyle = g; ctx.fillRect(s.x - 160, s.y - 160, 320, 320);
+    ctx.drawImage(warmSprite(), s.x - 160, s.y - 160, 320, 320);
     ctx.restore();
   }
 }
@@ -5736,6 +6242,8 @@ const TXT = {
   dicaControles:
     '<kbd>A</kbd><kbd>D</kbd> andar <span class="sep"></span> <kbd>Shift</kbd> correr <span class="sep"></span> <kbd>Espaço</kbd> pular <span class="sep"></span> <kbd>W</kbd><kbd>S</kbd> escada <span class="sep"></span> <kbd>E</kbd> examinar <span class="sep"></span> <kbd>Q</kbd> cabelos <span class="sep"></span> <kbd>F</kbd> Lume <span class="sep"></span> <kbd>R</kbd> curar <span class="sep"></span> <kbd>Esc</kbd> pausa',
   dicaLaco: 'Chegue perto da argola e aperte <kbd>Q</kbd> para prender os cabelos e subir.',
+  dicaExplorar: 'Explore a torre: suba, desça e examine o que chamar sua atenção ({E}).',
+  dicaJanela: 'Quando quiser sair, vá até a <b>janela grande do quarto</b> e desça por ela. Siga a seta dourada.',
 };
 
 const CONTROLES_HTML = `
@@ -5831,10 +6339,28 @@ function stones(g, x, y, w, h, base, seed = 1) {
       g.fillStyle = shade(base, amt);
       const sx = Math.max(x, rx + 2), ex = Math.min(x + w, rx + sw - 2);
       if (ex > sx) {
-        roundRect(g, sx, ry + 2, ex - sx, Math.min(rowH - 4, y + h - ry - 2), 5);
+        const bh = Math.min(rowH - 4, y + h - ry - 2);
+        roundRect(g, sx, ry + 2, ex - sx, bh, 5);
         g.fill();
-        g.fillStyle = 'rgba(255,240,220,0.12)';
-        g.fillRect(sx + 3, ry + 3, ex - sx - 6, 2);
+        // volume: a pedra é mais escura embaixo e tem uma borda clara em cima
+        if (bh > 8 && ex - sx > 12) {
+          g.fillStyle = 'rgba(40,18,24,0.16)';
+          roundRect(g, sx, ry + 2 + bh * 0.62, ex - sx, bh * 0.38, 4); g.fill();
+          g.fillStyle = 'rgba(255,240,220,0.16)';
+          roundRect(g, sx + 2, ry + 3, ex - sx - 4, 3, 1.5); g.fill();
+          g.fillStyle = 'rgba(255,240,220,0.07)';
+          g.fillRect(sx + 1, ry + 6, 2, bh - 9);
+          // marcas e pontinhos da pedra
+          if (rnd() < 0.55) {
+            g.fillStyle = 'rgba(60,30,30,0.13)';
+            g.beginPath(); g.ellipse(sx + 8 + rnd() * (ex - sx - 16), ry + 8 + rnd() * (bh - 12), 2 + rnd() * 3, 1 + rnd() * 1.5, 0, 0, Math.PI * 2); g.fill();
+          }
+          if (rnd() < 0.25) {
+            g.strokeStyle = 'rgba(60,30,30,0.18)'; g.lineWidth = 1;
+            const cx = sx + 10 + rnd() * (ex - sx - 20);
+            g.beginPath(); g.moveTo(cx, ry + 4); g.lineTo(cx + 3, ry + 4 + bh * 0.4); g.lineTo(cx - 1, ry + 2 + bh * 0.75); g.stroke();
+          }
+        }
       }
       rx += sw;
     }
@@ -6524,7 +7050,25 @@ class Torre extends Area {
     }
   }
 
-  updateExtra() {
+  updateExtra(dt) {
+    // guia da saída, em duas etapas (até a Lira sair pela janela):
+    // 1) depois da dica de controles, uma mensagem convida a explorar a torre (sem seta);
+    // 2) depois de explorar um pouco, a mensagem manda ir até a janela grande e uma seta mostra o caminho
+    //    a partir de onde a Lira estiver (escadaria, escada de mão, janela).
+    if (!this.getS('saiu', false) && !this.game.ui.dialogOpen && !this.view) {
+      this.setaT = (this.setaT || 0) + (dt || 0);
+      const p = this.player;
+      if (p.feet > MID + 6) this.visitouTerreo = true;
+      else if (p.feet > TOP + 6) this.visitouBib = true;
+      if (this.setaT >= 13 && !this.getS('dica-explorar', false) && !this.game.state.flag('guia-janela')) {
+        this.setS('dica-explorar', true);
+        this.game.ui.showHint(this.game.ui.fmt(TXT.dicaExplorar), 9);
+      }
+      if (!this.game.state.flag('guia-janela') && (this.setaT >= 45 || (this.setaT >= 25 && this.visitouTerreo && this.visitouBib))) {
+        this.game.state.set('guia-janela');
+        this.game.ui.showHint(TXT.dicaJanela, 10);
+      }
+    }
     // a bandeira só conta como pista depois do diálogo; avisa o total de pistas
     if (this._lastFlag !== this.game.state.flag('pista-bandeira')) {
       const was = this._lastFlag;
@@ -6534,6 +7078,47 @@ class Torre extends Area {
         setTimeout(wait, 300);
       }
     }
+  }
+
+  // próximo ponto do caminho até a janela de saída, conforme o andar em que a Lira está
+  guiaAlvo() {
+    const p = this.player;
+    if (p.feet <= TOP + 6 || p.anim?.state === 'climb') return { x: 1030, y: 290 };   // quarto (ou na escada de mão): a janela
+    if (p.feet <= MID + 6 && p.cx < 1000) return { x: 400, y: MID - 110 };            // biblioteca: a escada de mão
+    if (p.feet < GROUND - 6) return { x: 1000, y: MID - 70 };                         // na escadaria: o alto dela
+    return { x: 1470, y: GROUND - 120 };                                               // ateliê: o pé da escadaria
+  }
+
+  // seta dourada apontando o caminho até a janela de saída (objeto 'sair'); na borda da tela quando o alvo está fora de vista
+  drawFront(ctx) {
+    if (!this.game.state.flag('guia-janela') || this.getS('saiu', false) || this.game.ui.dialogOpen || this.view) return;
+    const cam = this.game.camera, t = this.t || 0, z = cam.zoom || 1;
+    const { x: wx, y: wy } = this.guiaAlvo();
+    ctx.save();
+    if (wx > cam.left + 30 && wx < cam.right - 30 && wy > cam.top + 20 && wy < cam.bottom) {
+      const y = wy - 10 + Math.sin(t * 5) * 6;
+      ctx.globalCompositeOperation = 'lighter';
+      const gr = ctx.createRadialGradient(wx, y, 0, wx, y, 34);
+      gr.addColorStop(0, 'rgba(255,220,130,0.45)'); gr.addColorStop(1, 'rgba(255,210,120,0)');
+      ctx.fillStyle = gr; ctx.fillRect(wx - 34, y - 34, 68, 68);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.fillStyle = '#f2c14e'; ctx.strokeStyle = '#5a3e10'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(wx - 6, y - 22); ctx.lineTo(wx + 6, y - 22); ctx.lineTo(wx + 6, y - 6); ctx.lineTo(wx + 14, y - 6);
+      ctx.lineTo(wx, y + 10); ctx.lineTo(wx - 14, y - 6); ctx.lineTo(wx - 6, y - 6); ctx.closePath();
+      ctx.fill(); ctx.stroke();
+    } else {
+      const ang = Math.atan2(wy - this.player.cy, wx - this.player.cx);
+      const ex = Math.max(cam.left + 34 / z, Math.min(cam.right - 34 / z, wx));
+      const ey = Math.max(cam.top + 60 / z, Math.min(cam.bottom - 90 / z, wy));
+      const pulse = 1 + Math.sin(t * 6) * 0.08;
+      ctx.translate(ex, ey); ctx.scale(pulse / z, pulse / z);
+      ctx.fillStyle = 'rgba(28,22,48,0.85)'; ctx.strokeStyle = '#f2c14e'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(0, 0, 20, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.rotate(ang); ctx.fillStyle = '#f2c14e';
+      ctx.beginPath(); ctx.moveTo(10, 0); ctx.lineTo(-5, -9); ctx.lineTo(-5, 9); ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
   }
 
   paintBurst() {
@@ -7048,7 +7633,7 @@ return { get MT() { return MT; } };
 
 // ===== js/game/render/forestbg.js =====
 __m["js/game/render/forestbg.js"] = (function () {
-const { mulberry32 } = __m["js/engine/util.js"];
+const { mulberry32, drawLayer, hazeLayer } = __m["js/engine/util.js"];
 
 // Fundo da floresta por dentro: camadas que se repetem, com paralaxe horizontal e vertical.
 const TW = 1920, TH = 820;
@@ -7120,8 +7705,18 @@ function build() {
       }, x, w * 3);
     }
     g.fillStyle = '#3e6a45'; g.fillRect(0, 760, TW, 60);
+    // luz do sol batendo de lado nos troncos e manchas claras nas copas
+    g.globalCompositeOperation = 'source-atop';
+    const lg = g.createLinearGradient(0, 0, 0, TH);
+    lg.addColorStop(0, 'rgba(255,240,190,0.16)'); lg.addColorStop(0.6, 'rgba(255,240,190,0)'); lg.addColorStop(1, 'rgba(20,40,30,0.25)');
+    g.fillStyle = lg; g.fillRect(0, 0, TW, TH);
+    g.globalCompositeOperation = 'source-over';
     out.push({ c, f: 0.6, fy: 0.45, y: 0 });
   }
+  // perspectiva aérea: quanto mais longe, mais a camada se mistura com o céu
+  hazeLayer(out[0].c, 'rgba(220,232,240,A)', 0.45);
+  hazeLayer(out[1].c, 'rgba(225,236,225,A)', 0.4);
+  hazeLayer(out[2].c, 'rgba(230,238,215,A)', 0.22);
   layers = out;
 }
 
@@ -7136,13 +7731,13 @@ function drawForestBackground(ctx, cam, t, W = cam.vw || 960, H = 540) {
   const sx = 760 - (cam.x * 0.02) % 200, sy = 120 - (cam.y - 1000) * 0.03;
   const sg = ctx.createRadialGradient(sx, sy, 0, sx, sy, 220);
   sg.addColorStop(0, 'rgba(255,246,214,0.95)'); sg.addColorStop(1, 'rgba(255,230,170,0)');
-  ctx.fillStyle = sg; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = sg; ctx.fillRect(sx - 220, sy - 220, 440, 440);   // só onde o sol aparece
   for (const L of layers) {
     let ox = -((cam.x * L.f) % TW);
     if (ox > 0) ox -= TW;
     const oy = H - TH + 160 - (cam.y - 1100) * L.fy;
-    ctx.drawImage(L.c, ox, oy);
-    if (ox + TW < W) ctx.drawImage(L.c, ox + TW, oy);
+    drawLayer(ctx, L.c, ox, oy, W, H);
+    if (ox + TW < W) drawLayer(ctx, L.c, ox + TW, oy, W, H);
   }
   // névoa quente
   const haze = ctx.createLinearGradient(0, 0, 0, H);
@@ -7708,29 +8303,9 @@ class Floresta extends Area {
   // ---------- Desenho ----------
   drawBackground(ctx) { drawForestBackground(ctx, this.game.camera, this.t); }
 
-  renderStatic() {
-    const res = Math.min(1.25, Math.max(1, this.game.pixelScale || 1));
-    this.chunks = [];
-    for (let x = 0; x < this.width; x += CHUNK) {
-      const c = document.createElement('canvas');
-      c.width = Math.ceil(CHUNK * res); c.height = Math.ceil((this.height - CY) * res);
-      const g = c.getContext('2d');
-      g.scale(res, res);
-      g.translate(-x, -CY);
-      g.beginPath(); g.rect(x, CY, CHUNK, this.height - CY); g.clip();
-      this.drawStatic(g, x, x + CHUNK);
-      this.chunks.push({ x, c });
-    }
-    return null;
-  }
+  renderStatic() { return this.initChunks(CHUNK, CY); }
 
-  drawStaticLayer(ctx) {
-    const cam = this.game.camera;
-    for (const ch of this.chunks) {
-      if (ch.x > cam.right || ch.x + CHUNK < cam.left) continue;
-      ctx.drawImage(ch.c, ch.x, CY, CHUNK, this.height - CY);
-    }
-  }
+  drawStaticLayer(ctx) { const cam = this.game.camera; this.drawChunks(ctx, cam.left, cam.right); }
 
   drawStatic(g, x0, x1) {
     const vis = (a, b) => b >= x0 - 60 && a <= x1 + 60;
@@ -8109,14 +8684,37 @@ function ground(g, a, b, y, x0, x1) {
   // raízes
   g.strokeStyle = 'rgba(90,60,40,0.8)'; g.lineWidth = 3;
   for (let x = s; x < e; x += 140) { g.beginPath(); g.moveTo(x, y + 10); g.quadraticCurveTo(x + 30, y + 40, x + 10 + rnd() * 40, y + 80); g.stroke(); }
+  // camadas de terra (estratos) com bordas onduladas
+  for (const [dy, col] of [[70, 'rgba(120,84,58,0.35)'], [150, 'rgba(40,26,20,0.22)'], [220, 'rgba(120,84,58,0.2)']]) {
+    g.fillStyle = col;
+    g.beginPath(); g.moveTo(s, y + dy);
+    for (let x = s; x <= e; x += 24) g.lineTo(x, y + dy + Math.sin(x * 0.021 + dy) * 6 + Math.sin(x * 0.073) * 3);
+    g.lineTo(e, y + dy + 14); g.lineTo(s, y + dy + 14); g.closePath(); g.fill();
+  }
+  // pedrinhas com luz em cima
+  for (let x = s; x < e; x += 46) {
+    const px = x + rnd() * 30, py = y + 26 + rnd() * 230, pr = 3 + rnd() * 5;
+    g.fillStyle = 'rgba(70,52,46,0.9)'; g.beginPath(); g.ellipse(px, py, pr * 1.3, pr, 0, 0, Math.PI * 2); g.fill();
+    g.fillStyle = 'rgba(190,160,130,0.45)'; g.beginPath(); g.ellipse(px - pr * 0.25, py - pr * 0.4, pr * 0.8, pr * 0.4, 0, 0, Math.PI * 2); g.fill();
+  }
   // trilha de terra clara
   g.fillStyle = '#a77d55'; g.fillRect(s, y + 6, e - s, 8);
+  g.fillStyle = 'rgba(70,40,24,0.35)'; g.fillRect(s, y + 14, e - s, 5);   // sombra da grama sobre a terra
   // borda de grama
   g.fillStyle = '#4f8a4a';
   g.beginPath(); g.moveTo(s, y + 8);
   for (let x = s; x <= e; x += 10) g.lineTo(x, y - 2 + Math.sin(x * 0.13) * 2);
   g.lineTo(e, y + 8); g.closePath(); g.fill();
   g.fillStyle = '#6fae5e'; g.fillRect(s, y - 2, e - s, 3);
+  // fiozinhos de capim pendurados na borda e folhinhas no alto
+  g.strokeStyle = '#3f7a42'; g.lineWidth = 1.4; g.lineCap = 'round';
+  g.beginPath();
+  for (let x = s; x < e; x += 7 + rnd() * 9) { const L = 3 + rnd() * 7; g.moveTo(x, y + 6); g.quadraticCurveTo(x + 1.5, y + 6 + L * 0.6, x + 0.5, y + 6 + L); }
+  g.stroke();
+  g.strokeStyle = '#7cbf68'; g.lineWidth = 1.3;
+  g.beginPath();
+  for (let x = s; x < e; x += 5 + rnd() * 7) { const L = 3 + rnd() * 6, lean = (rnd() - 0.5) * 4; g.moveTo(x, y); g.quadraticCurveTo(x + lean * 0.3, y - L * 0.6, x + lean, y - L); }
+  g.stroke();
 }
 
 function trunk(g, x, w, base) {
@@ -8647,7 +9245,7 @@ return { get RT() { return RT; } };
 
 // ===== js/game/render/reinobg.js =====
 __m["js/game/render/reinobg.js"] = (function () {
-const { mulberry32 } = __m["js/engine/util.js"];
+const { mulberry32, drawLayer, hazeLayer } = __m["js/engine/util.js"];
 
 // Fundo de Valdouro: céu de fim de tarde, colinas, o castelo no alto e telhados ao longe.
 // Cada camada é desenhada uma vez num canvas que se repete com paralaxe.
@@ -8727,6 +9325,9 @@ function build() {
     }
     out.push({ c, f: 0.3, fy: 0.2 });
   }
+  hazeLayer(out[0].c, 'rgba(246,220,200,A)', 0.45);
+  hazeLayer(out[1].c, 'rgba(246,214,190,A)', 0.35);
+  hazeLayer(out[2].c, 'rgba(250,214,180,A)', 0.2);
   layers = out;
 }
 
@@ -8745,8 +9346,8 @@ function drawReinoBackground(ctx, cam, t, W = cam.vw || 960, H = 540) {
     let ox = -((cam.x * L.f) % TW);
     if (ox > 0) ox -= TW;
     const oy = H - TH + 140 - (cam.y - 1100) * L.fy;
-    ctx.drawImage(L.c, ox, oy);
-    if (ox + TW < W) ctx.drawImage(L.c, ox + TW, oy);
+    drawLayer(ctx, L.c, ox, oy, W, H);
+    if (ox + TW < W) drawLayer(ctx, L.c, ox + TW, oy, W, H);
   }
 }
 
@@ -9107,28 +9708,9 @@ class Reino extends Area {
   // ---------- Desenho ----------
   drawBackground(ctx) { drawReinoBackground(ctx, this.game.camera, this.t); }
 
-  renderStatic() {
-    const res = Math.min(1.25, Math.max(1, this.game.pixelScale || 1));
-    this.chunks = [];
-    for (let x = 0; x < this.width; x += CHUNK) {
-      const c = document.createElement('canvas');
-      c.width = Math.ceil(CHUNK * res); c.height = Math.ceil((this.height - CY) * res);
-      const g = c.getContext('2d');
-      g.scale(res, res); g.translate(-x, -CY);
-      g.beginPath(); g.rect(x, CY, CHUNK, this.height - CY); g.clip();
-      this.drawStatic(g, x, x + CHUNK);
-      this.chunks.push({ x, c });
-    }
-    return null;
-  }
+  renderStatic() { return this.initChunks(CHUNK, CY); }
 
-  drawStaticLayer(ctx) {
-    const cam = this.game.camera;
-    for (const ch of this.chunks) {
-      if (ch.x > cam.right || ch.x + CHUNK < cam.left) continue;
-      ctx.drawImage(ch.c, ch.x, CY, CHUNK, this.height - CY);
-    }
-  }
+  drawStaticLayer(ctx) { const cam = this.game.camera; this.drawChunks(ctx, cam.left, cam.right); }
 
   drawStatic(g, x0, x1) {
     const vis = (a, b) => b >= x0 - 80 && a <= x1 + 80;
@@ -9792,6 +10374,7 @@ return { get LanternSky() { return LanternSky; }, get halo() { return halo; } };
 // ===== js/game/areas/festival.js =====
 __m["js/game/areas/festival.js"] = (function () {
 const { Area } = __m["js/game/area.js"];
+const { drawLayer, hazeLayer } = __m["js/engine/util.js"];
 const { FT } = __m["js/game/data/textos_festival.js"];
 const P = __m["js/game/render/props.js"];
 const { drawCastle } = __m["js/game/render/reinobg.js"];
@@ -10283,30 +10866,14 @@ class Festival extends Area {
       const TW = Lr.c.width;
       let ox = -((cam.x * Lr.f + (Lr.off || 0)) % TW); if (ox > 0) ox -= TW;
       const oy = 540 - Lr.c.height + 150 - (cam.y - 1100) * Lr.fy;
-      for (let xx = ox; xx < cam.vw; xx += TW) ctx.drawImage(Lr.c, xx, oy);
+      for (let xx = ox; xx < cam.vw; xx += TW) drawLayer(ctx, Lr.c, xx, oy, cam.vw, 540);
     }
     // lanternas distantes atrás do mundo
     this.sky.draw(ctx, t, { maxZ: 0.62 });
   }
 
-  renderStatic() {
-    const res = Math.min(1.25, Math.max(1, this.game.pixelScale || 1));
-    this.chunks = [];
-    for (let x = 0; x < this.width; x += CHUNK) {
-      const c = document.createElement('canvas');
-      c.width = Math.ceil(CHUNK * res); c.height = Math.ceil((this.height - CY) * res);
-      const g = c.getContext('2d');
-      g.scale(res, res); g.translate(-x, -CY);
-      g.beginPath(); g.rect(x, CY, CHUNK, this.height - CY); g.clip();
-      this.drawStatic(g, x, x + CHUNK);
-      this.chunks.push({ x, c });
-    }
-    return null;
-  }
-  drawStaticLayer(ctx) {
-    const cam = this.game.camera;
-    for (const ch of this.chunks) if (!(ch.x > cam.right || ch.x + CHUNK < cam.left)) ctx.drawImage(ch.c, ch.x, CY, CHUNK, this.height - CY);
-  }
+  renderStatic() { return this.initChunks(CHUNK, CY); }
+  drawStaticLayer(ctx) { const cam = this.game.camera; this.drawChunks(ctx, cam.left, cam.right); }
 
   drawStatic(g, x0, x1) {
     const vis = (a, b) => b >= x0 - 80 && a <= x1 + 80;
@@ -10611,6 +11178,8 @@ function buildLayers() {
     }
     out.push({ c, f: 0.28, fy: 0.2 });
   }
+  hazeLayer(out[0].c, 'rgba(90,70,140,A)', 0.5);
+  hazeLayer(out[1].c, 'rgba(80,60,120,A)', 0.35);
   return out;
 }
 
@@ -11205,28 +11774,9 @@ class Castelo extends Area {
   // ---------- desenho ----------
   drawBackground(ctx) { drawReinoBackground(ctx, this.game.camera, this.t); }
 
-  renderStatic() {
-    const res = this.game.quality === 'alta' ? Math.min(1.25, Math.max(1, this.game.pixelScale || 1)) : 1;
-    this.chunks = [];
-    for (let x = 0; x < this.width; x += CHUNK) {
-      const c = document.createElement('canvas');
-      c.width = Math.ceil(CHUNK * res); c.height = Math.ceil((this.height - CY) * res);
-      const g = c.getContext('2d');
-      g.scale(res, res); g.translate(-x, -CY);
-      g.beginPath(); g.rect(x, CY, CHUNK, this.height - CY); g.clip();
-      this.drawStatic(g, x, x + CHUNK);
-      this.chunks.push({ x, c });
-    }
-    return null;
-  }
+  renderStatic() { return this.initChunks(CHUNK, CY); }
 
-  drawStaticLayer(ctx) {
-    const cam = this.game.camera;
-    for (const ch of this.chunks) {
-      if (ch.x > cam.right || ch.x + CHUNK < cam.left) continue;
-      ctx.drawImage(ch.c, ch.x, CY, CHUNK, this.height - CY);
-    }
-  }
+  drawStaticLayer(ctx) { const cam = this.game.camera; this.drawChunks(ctx, cam.left, cam.right); }
 
   drawStatic(g, x0, x1) {
     const vis = (a, b) => b >= x0 - 60 && a <= x1 + 60;
@@ -12566,7 +13116,7 @@ class Minas extends Area {
       ctx.fillStyle = col;
       const n = Math.ceil(Wv / step) + 3, first = Math.floor(off / step) - 1;
       for (let k = first; k < first + n; k++) {
-        const r = mulberry32(seed * 1000 + k)();
+        const r = mulberry32.first(seed * 1000 + k);
         const sx = k * step - off;
         const w = 60 + r * 80, h = 260 + r * 160;
         ctx.beginPath();
@@ -12578,7 +13128,7 @@ class Minas extends Area {
     // brilhos distantes de cristal
     ctx.save(); ctx.globalCompositeOperation = 'lighter';
     for (let i = 0; i < 26; i++) {
-      const r = mulberry32(500 + i)(), r2 = mulberry32(900 + i)();
+      const r = mulberry32.first(500 + i), r2 = mulberry32.first(900 + i);
       const sx = ((r * 2400 - cam.x * 0.15) % 2400 + 2400) % 2400 - 200;
       const sy = 80 + r2 * 380;
       ctx.fillStyle = `rgba(170,200,255,${0.12 + Math.sin(t * 1.5 + i) * 0.06})`;
@@ -12587,27 +13137,8 @@ class Minas extends Area {
     ctx.restore();
   }
 
-  renderStatic() {
-    const res = this.game.quality === 'alta' ? Math.min(1.25, Math.max(1, this.game.pixelScale || 1)) : 1;
-    this.chunks = [];
-    for (let x = 0; x < this.width; x += CHUNK) {
-      const c = document.createElement('canvas');
-      c.width = Math.ceil(CHUNK * res); c.height = Math.ceil((this.height - CY) * res);
-      const g = c.getContext('2d');
-      g.scale(res, res); g.translate(-x, -CY);
-      g.beginPath(); g.rect(x, CY, CHUNK, this.height - CY); g.clip();
-      this.drawStatic(g, x, x + CHUNK);
-      this.chunks.push({ x, c });
-    }
-    return null;
-  }
-  drawStaticLayer(ctx) {
-    const cam = this.game.camera;
-    for (const ch of this.chunks) {
-      if (ch.x > cam.right || ch.x + CHUNK < cam.left) continue;
-      ctx.drawImage(ch.c, ch.x, CY, CHUNK, this.height - CY);
-    }
-  }
+  renderStatic() { return this.initChunks(CHUNK, CY); }
+  drawStaticLayer(ctx) { const cam = this.game.camera; this.drawChunks(ctx, cam.left, cam.right); }
 
   drawStatic(g, x0, x1) {
     const vis = (a, b) => b >= x0 - 60 && a <= x1 + 60;
@@ -14239,7 +14770,7 @@ class Santuario extends Area {
     ctx.fillStyle = gr; ctx.fillRect(0, 0, Wv, 540);
     // estrelas
     for (let i = 0; i < 90; i++) {
-      const r = mulberry32(300 + i)(), r2 = mulberry32(700 + i)();
+      const r = mulberry32.first(300 + i), r2 = mulberry32.first(700 + i);
       const sx = ((r * 2600 - cam.x * 0.03) % 2600 + 2600) % 2600 - 300, sy = r2 * 330;
       ctx.fillStyle = `rgba(255,248,230,${(0.25 + Math.sin(t * 1.3 + i) * 0.15) * (1 - dawn * 0.8)})`;
       ctx.fillRect(sx, sy, 1.6, 1.6);
@@ -14257,12 +14788,12 @@ class Santuario extends Area {
     // Valdouro lá embaixo, com as lanternas (poucas antes do final, todas depois)
     const vx = Wv * 0.35 - cam.x * 0.05;
     ctx.fillStyle = mix('#1e1630', '#4a3a5a', dawn);
-    for (let i = 0; i < 26; i++) { const hx = vx + i * 22, hh = 12 + mulberry32(40 + i)() * 18; ctx.fillRect(hx, 470 - hh, 18, hh + 70); }
+    for (let i = 0; i < 26; i++) { const hx = vx + i * 22, hh = 12 + mulberry32.first(40 + i) * 18; ctx.fillRect(hx, 470 - hh, 18, hh + 70); }
     ctx.save(); ctx.globalCompositeOperation = 'lighter';
     const lit = fim ? 60 : 6;
     for (let i = 0; i < 60; i++) {
       if (i >= lit) break;
-      const r = mulberry32(900 + i)(), r2 = mulberry32(1300 + i)();
+      const r = mulberry32.first(900 + i), r2 = mulberry32.first(1300 + i);
       const lx = vx + r * 560, ly = 430 + r2 * 40 - (fim ? ((t * 6 + i * 13) % 160) : 0);
       ctx.fillStyle = `rgba(255,200,110,${0.6 + Math.sin(t * 3 + i) * 0.2})`; ctx.beginPath(); ctx.arc(lx, ly, 1.8, 0, Math.PI * 2); ctx.fill();
     }
@@ -14278,27 +14809,8 @@ class Santuario extends Area {
     ctx.restore();
   }
 
-  renderStatic() {
-    const res = this.game.quality === 'alta' ? Math.min(1.25, Math.max(1, this.game.pixelScale || 1)) : 1;
-    this.chunks = [];
-    for (let x = 0; x < this.width; x += CHUNK) {
-      const c = document.createElement('canvas');
-      c.width = Math.ceil(CHUNK * res); c.height = Math.ceil((this.height - CY) * res);
-      const g = c.getContext('2d');
-      g.scale(res, res); g.translate(-x, -CY);
-      g.beginPath(); g.rect(x, CY, CHUNK, this.height - CY); g.clip();
-      this.drawStatic(g, x, x + CHUNK);
-      this.chunks.push({ x, c });
-    }
-    return null;
-  }
-  drawStaticLayer(ctx) {
-    const cam = this.game.camera;
-    for (const ch of this.chunks) {
-      if (ch.x > cam.right || ch.x + CHUNK < cam.left) continue;
-      ctx.drawImage(ch.c, ch.x, CY, CHUNK, this.height - CY);
-    }
-  }
+  renderStatic() { return this.initChunks(CHUNK, CY); }
+  drawStaticLayer(ctx) { const cam = this.game.camera; this.drawChunks(ctx, cam.left, cam.right); }
 
   drawStatic(g, x0, x1) {
     const vis = (a, b) => b >= x0 - 80 && a <= x1 + 80;
@@ -14592,11 +15104,11 @@ class Santuario extends Area {
       const gr = ctx.createLinearGradient(0, 0, 0, 540); gr.addColorStop(0, '#1a1438'); gr.addColorStop(1, '#4a2a50');
       ctx.fillStyle = gr; ctx.fillRect(0, 0, Wv, 540);
       ctx.fillStyle = '#2a1e3a';
-      for (let i = 0; i < 40; i++) { const r = mulberry32(60 + i)(); const hx = i * (Wv / 38) - 10, hh = 60 + r * 120; ctx.fillRect(hx, 540 - hh, Wv / 38 + 2, hh); ctx.beginPath(); ctx.moveTo(hx - 4, 540 - hh); ctx.lineTo(hx + Wv / 76, 540 - hh - 26); ctx.lineTo(hx + Wv / 38 + 6, 540 - hh); ctx.fill(); }
+      for (let i = 0; i < 40; i++) { const r = mulberry32.first(60 + i); const hx = i * (Wv / 38) - 10, hh = 60 + r * 120; ctx.fillRect(hx, 540 - hh, Wv / 38 + 2, hh); ctx.beginPath(); ctx.moveTo(hx - 4, 540 - hh); ctx.lineTo(hx + Wv / 76, 540 - hh - 26); ctx.lineTo(hx + Wv / 38 + 6, 540 - hh); ctx.fill(); }
       ctx.fillStyle = '#3a2a4a'; ctx.fillRect(Wv * 0.7, 230, 60, 310); ctx.beginPath(); ctx.moveTo(Wv * 0.7 - 10, 230); ctx.lineTo(Wv * 0.7 + 30, 180); ctx.lineTo(Wv * 0.7 + 70, 230); ctx.fill();
       ctx.globalCompositeOperation = 'lighter';
       for (let i = 0; i < 90; i++) {
-        const r = mulberry32(1000 + i)(), r2 = mulberry32(2000 + i)();
+        const r = mulberry32.first(1000 + i), r2 = mulberry32.first(2000 + i);
         const on = clamp(k * 1.6 - r * 0.8, 0, 1);
         const lx = r * Wv, ly = 540 - r2 * 160 - (i % 3 === 0 ? ((t * 14 + i * 20) % 300) : 0);
         const gr2 = ctx.createRadialGradient(lx, ly, 0, lx, ly, 14); gr2.addColorStop(0, `rgba(255,200,110,${0.9 * on})`); gr2.addColorStop(1, 'rgba(255,200,110,0)');
@@ -14609,7 +15121,7 @@ class Santuario extends Area {
       ctx.fillStyle = '#7a3f45'; ctx.beginPath(); ctx.moveTo(Wv * 0.7 - 66, 126); ctx.lineTo(Wv * 0.7, 30); ctx.lineTo(Wv * 0.7 + 66, 126); ctx.fill();
       ctx.fillStyle = '#2f4a2a'; ctx.fillRect(0, 470, Wv, 70);
       for (let i = 0; i < 70; i++) {
-        const r = mulberry32(3000 + i)(), r2 = mulberry32(4000 + i)();
+        const r = mulberry32.first(3000 + i), r2 = mulberry32.first(4000 + i);
         const open = clamp(k * 1.5 - r * 0.6, 0, 1), fx = r * Wv * 0.6 + 40, fy = 480 + r2 * 40;
         ctx.strokeStyle = '#3f6a3c'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(fx, 540); ctx.lineTo(fx, fy); ctx.stroke();
         if (open > 0) P.flower(ctx, fx, fy, 3 + open * 5, '#f2c14e', '#fff4c8');
@@ -15274,7 +15786,7 @@ class Lago extends Area {
     gr.addColorStop(0, mix('#6a7ab8', '#0e0c2a', n)); gr.addColorStop(0.55, mix('#e8a88a', '#2a2150', n)); gr.addColorStop(1, mix('#f6d29a', '#4a3460', n));
     ctx.fillStyle = gr; ctx.fillRect(0, 0, Wv, 540);
     if (n > 0.05) for (let i = 0; i < 110; i++) {
-      const r = mulberry32(50 + i)(), r2 = mulberry32(450 + i)();
+      const r = mulberry32.first(50 + i), r2 = mulberry32.first(450 + i);
       const sx = ((r * 2600 - cam.x * 0.02) % 2600 + 2600) % 2600 - 300, sy = r2 * 300;
       ctx.fillStyle = `rgba(255,248,230,${(0.3 + Math.sin(t * 1.4 + i) * 0.2) * n})`; ctx.fillRect(sx, sy, 1.6, 1.6);
     }
@@ -15303,24 +15815,8 @@ class Lago extends Area {
     ctx.lineTo(Wv, hz + 4); ctx.fill();
   }
 
-  renderStatic() {
-    const res = this.game.quality === 'alta' ? Math.min(1.25, Math.max(1, this.game.pixelScale || 1)) : 1;
-    this.chunks = [];
-    for (let x = 0; x < this.width; x += CHUNK) {
-      const c = document.createElement('canvas');
-      c.width = Math.ceil(CHUNK * res); c.height = Math.ceil((this.height - CY) * res);
-      const g = c.getContext('2d');
-      g.scale(res, res); g.translate(-x, -CY);
-      g.beginPath(); g.rect(x, CY, CHUNK, this.height - CY); g.clip();
-      this.drawStatic(g, x, x + CHUNK);
-      this.chunks.push({ x, c });
-    }
-    return null;
-  }
-  drawStaticLayer(ctx) {
-    const cam = this.game.camera;
-    for (const ch of this.chunks) if (!(ch.x > cam.right || ch.x + CHUNK < cam.left)) ctx.drawImage(ch.c, ch.x, CY, CHUNK, this.height - CY);
-  }
+  renderStatic() { return this.initChunks(CHUNK, CY); }
+  drawStaticLayer(ctx) { const cam = this.game.camera; this.drawChunks(ctx, cam.left, cam.right); }
 
   drawStatic(g, x0, x1) {
     const vis = (a, b) => b >= x0 - 120 && a <= x1 + 120;
@@ -15413,7 +15909,7 @@ class Lago extends Area {
     ctx.beginPath(); ctx.rect(L, WL + 2, R - L, 420); ctx.clip();
     ctx.translate(0, WL * 2 + 4); ctx.scale(1, -1);
     ctx.globalAlpha = 0.24 + n * 0.06;
-    for (const ch of this.chunks) if (!(ch.x > R || ch.x + CHUNK < L)) ctx.drawImage(ch.c, ch.x, CY, CHUNK, this.height - CY);
+    this.drawChunks(ctx, L, R);
     ctx.restore();
     // brilho do sol (ou da lua) na água
     ctx.save(); ctx.globalCompositeOperation = 'lighter';
@@ -15765,7 +16261,7 @@ const Climax = {
     const dg = ctx.createLinearGradient(0, 0, 0, 540); dg.addColorStop(0, 'rgba(30,16,60,0.6)'); dg.addColorStop(1, 'rgba(60,30,80,0.3)'); ctx.fillStyle = dg; ctx.fillRect(0, 0, Wv, 540);
     ctx.globalCompositeOperation = 'lighter';
     for (let i = 0; i < 30; i++) {
-      const r = mulberry32(80 + i)(), r2 = mulberry32(180 + i)();
+      const r = mulberry32.first(80 + i), r2 = mulberry32.first(180 + i);
       const x = ((r * (Wv + 200) + t * (40 + r2 * 40)) % (Wv + 200)) - 100, y = 40 + r2 * 200 - ((t * 10 + i * 30) % 60);
       ctx.fillStyle = `rgba(255,210,130,${0.35 + Math.sin(t * 3 + i) * 0.15})`;
       ctx.fillRect(x, y, 6, 1.6);
@@ -15824,7 +16320,7 @@ const Climax = {
       const cam = g.camera, t = a.t;
       if (800 < cam.left || 480 > cam.right) return;
       for (let i = 0; i < 22; i++) {
-        const r = mulberry32(500 + i)(), x = 530 + r * 230, y = G - 8 - mulberry32(900 + i)() * 30;
+        const r = mulberry32.first(500 + i), x = 530 + r * 230, y = G - 8 - mulberry32.first(900 + i) * 30;
         ctx.strokeStyle = '#3f6a3c'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(x, G); ctx.lineTo(x, y); ctx.stroke();
         P.flower(ctx, x, y, 4 + (i % 3), i % 2 ? '#f2c14e' : '#ffe08a', '#fff4c8');
       }
@@ -17434,6 +17930,7 @@ const { Quests } = __m["js/game/quests.js"];
 const { Mysteries } = __m["js/game/misterios.js"];
 const { Particles } = __m["js/engine/animation.js"];
 const { Hair } = __m["js/engine/hair.js"];
+const { Bichinho } = __m["js/game/render/lira.js"];
 const { Torre } = __m["js/game/areas/torre.js"];
 const { Sotao } = __m["js/game/areas/sotao.js"];
 const { Floresta } = __m["js/game/areas/floresta.js"];
@@ -17539,6 +18036,180 @@ game.goCastelo = (area) => {
   } else go();
 };
 
+// ---------- Guia das missões principais: seta dourada para o próximo passo ----------
+// Mostra onde ir na etapa atual da missão principal. Se o objetivo está em outra região, a seta aponta a saída
+// que leva até lá; dentro da torre e do castelo, ela passa pelas escadas do andar certo.
+// Fora da tela, vira a seta redonda na borda (como a da janela da torre).
+game.guia = (() => {
+  const PRINCIPAIS = ['trilha', 'mapa', 'festival', 'convite', 'documento', 'lembranca', 'preparo', 'chama'];
+  const objS = (area, k) => !!game.state.obj[area + ':' + k];
+  // saídas entre regiões: [região de destino, id do objeto da saída, condição]
+  const SAIDAS = {
+    torre: [['floresta', 'sair']],
+    sotao: [['torre', 'descer']],
+    floresta: [['torre', 'torre'], ['reino', 'arco'], ['minas', 'laje', () => objS('floresta', 'mina-aberta')]],
+    reino: [['floresta', 'voltar'], ['festival', 'cais', () => Quests.done(game, 'mapa')], ['castelo', 'castelo', () => Quests.done(game, 'festival')]],
+    festival: [['reino', 'subir'], ['lago', 'ir-lago', () => Quests.done(game, 'festival')]],
+    castelo: [['reino', 'sair']],
+    minas: [['floresta', 'sair'], ['santuario', 'porta-sol', () => game.state.flag('porta-sol')]],
+    santuario: [['minas', 'voltar']],
+    lago: [['festival', 'voltar']],
+  };
+  const proximaSaida = (de, para) => {
+    if (de === para) return null;
+    const prev = { [de]: null }, fila = [de];
+    while (fila.length) {
+      const r = fila.shift();
+      for (const [d, id, ok] of SAIDAS[r] || []) {
+        if (d in prev || (ok && !ok())) continue;
+        prev[d] = { r, id };
+        if (d === para) {
+          let k = d;
+          while (prev[k].r !== de) k = prev[k].r;
+          return prev[k].id;
+        }
+        fila.push(d);
+      }
+    }
+    return null;
+  };
+  // posição de um objeto, argola ou restauração da região (null se estiver escondido ou feito)
+  const achar = (a, id) => {
+    const o = a.objects.find((x) => x.id === id) || a.hooks.find((x) => x.id === id) || a.restores.find((x) => x.id === id);
+    if (!o || o.hidden || o.done) return null;
+    if (o.w) return { x: o.x + o.w / 2, y: o.y - 14, feet: o.floorY ?? o.y + o.h };
+    return { x: o.x, y: o.y - 30, feet: o.landing?.y ?? o.y + 40 };
+  };
+  const ALIADOS = [['aliado-odila', 'reino', 'npc-odila'], ['aliado-rainha', 'castelo', 'npc-rainha'], ['aliado-ismena', 'torre', 'npc-ismena']];
+
+  // objetivo da etapa atual: { area, id } ou { area, pt }
+  const objetivo = (a) => {
+    const s = game.state, Q = (id) => Quests.get(game, id);
+    const ativas = PRINCIPAIS.filter((id) => Q(id) && !Q(id).done);
+    const id = ativas.includes(s.tracked) ? s.tracked : ativas[0];
+    if (!id) {
+      // entre uma missão principal e outra: o caminho até onde a próxima começa
+      if (Quests.done(game, 'trilha') && !Q('mapa')) return { area: 'reino', pt: null };
+      if (Quests.done(game, 'mapa') && !Q('festival')) return { area: 'festival', pt: null };
+      if (Quests.done(game, 'festival') && !Q('convite')) return { area: 'castelo', pt: null };
+      return null;
+    }
+    const st = Q(id).step;
+    const at = (area, oid) => ({ area, id: oid });
+    switch (id) {
+      case 'trilha': {
+        const k = (x) => objS('floresta', x);
+        return at('floresta', !k('ponte') ? 'ponte' : !k('espinhos') ? 'espinheiro' : !k('porta') ? 'trava' : 'pegadas');
+      }
+      case 'mapa': return at('reino', ['npc-anselmo', 'npc-odila', 'npc-bruno', 'esconderijo'][st]);
+      case 'festival': return st === 0 ? at('festival', 'npc-caio') : st === 2 ? at('festival', 'ponta') : null;
+      case 'convite': return at('castelo', st === 0 ? 'npc-rainha' : 'npc-clementina');
+      case 'documento': {
+        if (st === 0) return a.id === 'castelo' && a.books && !a.books[0].hidden ? null : at('castelo', 'poema');
+        if (st === 1) {
+          const i = [0, 1, 2].find((n) => !objS('castelo', 'vela' + n));
+          const c = [[2880, 668], [3040, 628], [3200, 668]][i ?? 0];
+          return { area: 'castelo', pt: { x: c[0], y: c[1] - 40, feet: 760 } };
+        }
+        return at('castelo', 'sol');
+      }
+      case 'lembranca': return at('castelo', st === 0 ? 'portaB' : 'caixinha');
+      case 'preparo': {
+        if (st === 0) return at('reino', 'npc-caio');
+        if (st === 1) {
+          const falta = ALIADOS.filter(([f]) => !s.flag(f));
+          const aqui = falta.find(([, r]) => r === a.id) || falta[0];
+          return aqui ? at(aqui[1], aqui[2]) : null;
+        }
+        return at('minas', 'porta-sol');
+      }
+      case 'chama': {
+        if (st === 0) { const i = [0, 1, 2].find((n) => !objS('santuario', 'bras' + n)); return i === undefined ? null : at('santuario', 'braseiro' + i); }
+        if (st === 1) return at('santuario', 'solcristal');
+        if (st === 2) return { area: 'santuario', pt: { x: 5790, y: 930, feet: 1000 } };
+        if (st === 3) return at('santuario', 'npc-aldo');
+        if (st === 4) { const i = [0, 1, 2].find((n) => !objS('santuario', 'lente' + n)); return i === undefined ? null : at('santuario', 'pilar' + i); }
+        return at('santuario', st === 5 ? 'gaiola' : 'disco');
+      }
+    }
+    return null;
+  };
+
+  // dentro da torre e do castelo: se o ponto está em outro andar, primeiro a escada
+  const andarTorre = (x, feet) => (feet <= 506 ? 0 : feet <= 906 && x < 1000 ? 1 : feet < 1294 ? 1.5 : 2);
+  const viaAndar = (a, pt) => {
+    const p = a.player;
+    if (a.id === 'torre') {
+      const pf = andarTorre(p.cx, p.feet), tf = andarTorre(pt.x, pt.feet);
+      if (pf === tf || (pf === 1.5 && tf === 2)) return pt;
+      if (tf < pf) return pf === 2 ? { x: 1470, y: 1180 } : pf === 1.5 ? { x: 1000, y: 830 } : { x: 400, y: 790 };
+      return pf === 0 ? { x: 400, y: 410 } : { x: 1000, y: 830 };
+    }
+    if (a.id === 'castelo') {
+      const cima = (f) => f <= 770;
+      if (cima(p.feet) !== cima(pt.feet)) return cima(p.feet) ? { x: 5650, y: 680 } : { x: 5250, y: 1110 };
+      if (cima(p.feet) && pt.x >= 7050 && p.cx < 7050) return { x: 6060, y: 616 };   // berçário: a porta no corredor
+    }
+    return pt;
+  };
+
+  const alvo = (a) => {
+    const o = objetivo(a);
+    if (!o) return null;
+    if (o.area === a.id) {
+      const pt = o.pt || (o.id && achar(a, o.id));
+      return pt ? viaAndar(a, pt) : null;
+    }
+    const sid = proximaSaida(a.id, o.area);
+    if (!sid) return null;
+    if (a.id === 'torre' && sid === 'sair') return viaAndar(a, { x: 1030, y: 290, feet: 500 });
+    const pt = achar(a, sid);
+    return pt ? viaAndar(a, pt) : null;
+  };
+
+  const seta = (ctx, a, wx, wy) => {
+    const cam = game.camera, t = a.t || 0, z = cam.zoom || 1;
+    ctx.save();
+    if (wx > cam.left + 30 && wx < cam.right - 30 && wy > cam.top + 20 && wy < cam.bottom) {
+      const y = wy - 10 + Math.sin(t * 5) * 6;
+      ctx.globalCompositeOperation = 'lighter';
+      const gr = ctx.createRadialGradient(wx, y, 0, wx, y, 34);
+      gr.addColorStop(0, 'rgba(255,220,130,0.45)'); gr.addColorStop(1, 'rgba(255,210,120,0)');
+      ctx.fillStyle = gr; ctx.fillRect(wx - 34, y - 34, 68, 68);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.fillStyle = '#f2c14e'; ctx.strokeStyle = '#5a3e10'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(wx - 6, y - 22); ctx.lineTo(wx + 6, y - 22); ctx.lineTo(wx + 6, y - 6); ctx.lineTo(wx + 14, y - 6);
+      ctx.lineTo(wx, y + 10); ctx.lineTo(wx - 14, y - 6); ctx.lineTo(wx - 6, y - 6); ctx.closePath();
+      ctx.fill(); ctx.stroke();
+    } else {
+      const ang = Math.atan2(wy - a.player.cy, wx - a.player.cx);
+      const ex = Math.max(cam.left + 34 / z, Math.min(cam.right - 34 / z, wx));
+      const ey = Math.max(cam.top + 60 / z, Math.min(cam.bottom - 90 / z, wy));
+      const pulse = 1 + Math.sin(t * 6) * 0.08;
+      ctx.translate(ex, ey); ctx.scale(pulse / z, pulse / z);
+      ctx.fillStyle = 'rgba(28,22,48,0.85)'; ctx.strokeStyle = '#f2c14e'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(0, 0, 20, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.rotate(ang); ctx.fillStyle = '#f2c14e';
+      ctx.beginPath(); ctx.moveTo(10, 0); ctx.lineTo(-5, -9); ctx.lineTo(-5, 9); ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+  };
+
+  return {
+    alvo,
+    draw(ctx, a) {
+      if (game.tutorial || a.id === 'tutorial' || !a.player || game.ui.dialogOpen || a.view || a.cutscene || game.cinematic) return;
+      // na torre, antes da primeira saída, quem guia é a dica "explore" e a seta da janela
+      if (a.id === 'torre' && !objS('torre', 'saiu')) return;
+      let p = alvo(a);
+      // na torre, sem outro lugar para apontar, a seta mostra a janela (a saída), até o fim da história
+      if (!p && a.id === 'torre' && !Quests.done(game, 'chama')) p = viaAndar(a, { x: 1030, y: 290, feet: 500 });
+      if (p) seta(ctx, a, p.x, p.y);
+    },
+  };
+})();
+
 // ---------- Celular: sem zoom, sem rolagem, tela inteira ----------
 (function lockViewport() {
   let m = document.querySelector('meta[name="viewport"]');
@@ -17605,6 +18276,8 @@ function applyConfig() {
   Hair.braidSize = ['curto', 'medio', 'grande'].includes(config.braid) ? config.braid : 'curto';
   // cabelo solto: mechas livres (padrão) ou presas com as xuxinhas lilás
   Hair.hairTies = config.ties === 'presas' ? 'presas' : 'soltas';
+  // bichinho do ombro: capivara (padrão) ou camaleão
+  Bichinho.tipo = config.pet === 'camaleao' ? 'camaleao' : 'capivara';
   document.body.classList.toggle('touch-mode', touchOn);
   refreshTouch();
 }
@@ -17647,19 +18320,28 @@ function resize() {
   game.view.w = vw;
   game.camera.vw = vw;
   game.camera.clamp?.();
-  frame.style.width = cw + 'px';
-  frame.style.height = ch + 'px';
+  if (frame.style.width !== cw + 'px') frame.style.width = cw + 'px';
+  if (frame.style.height !== ch + 'px') frame.style.height = ch + 'px';
   const dpr = Math.min({ alta: 2, media: 1.5, baixa: 1 }[game.quality] || 2, window.devicePixelRatio || 1);
-  canvas.width = Math.round(cw * dpr);
-  canvas.height = Math.round(ch * dpr);
-  game.pixelScale = (cw * dpr) / vw;
+  // trocar o tamanho do canvas apaga e realoca a imagem inteira: só quando o tamanho mudou de verdade
+  const pw = Math.round(cw * dpr), ph = Math.round(ch * dpr);
+  if (canvas.width !== pw) canvas.width = pw;
+  if (canvas.height !== ph) canvas.height = ph;
+  game.pixelScale = pw / vw;
   rotateEl.hidden = !(touchOn && wh > ww * 1.05);
   // o Safari às vezes mostra a página rolada depois de girar o aparelho
   if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
 }
 const rotateEl = document.getElementById('rotate');
-window.addEventListener('resize', resize);
-window.visualViewport?.addEventListener('resize', resize);
+// o Safari dispara muitos "resize" seguidos (barras aparecendo, teclado, giro): um ajuste por quadro basta
+let resizeQueued = false;
+function queueResize() {
+  if (resizeQueued) return;
+  resizeQueued = true;
+  requestAnimationFrame(() => { resizeQueued = false; resize(); });
+}
+window.addEventListener('resize', queueResize);
+window.visualViewport?.addEventListener('resize', queueResize);
 window.addEventListener('orientationchange', () => { setTimeout(resize, 250); setTimeout(resize, 700); });
 window.visualViewport?.addEventListener('scroll', () => { if (window.scrollY) window.scrollTo(0, 0); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(resize, 100); });
@@ -17728,6 +18410,7 @@ function openSettings(after) {
       : seg('braid', 'Tamanho da trança', [['curto', 'Curto'], ['medio', 'Médio'], ['grande', 'Grande']], Hair.braidSize) +
         '<p class="cfg-note">Muda só o comprimento da trança. O cabelo solto continua igual.</p>' +
         seg('ties', 'Cabelo solto', [['soltas', 'Mechas soltas'], ['presas', 'Preso com xuxinhas']], Hair.hairTies)) +
+    seg('pet', 'Bichinho do ombro', [['capivara', 'Capivara'], ['camaleao', 'Camaleão']], Bichinho.tipo) +
     '<div class="cfg-sec">Controles, som e imagem</div>' +
     seg('size', 'Tamanho dos controles de toque', [[0.85, 'Pequeno'], [1, 'Médio'], [1.2, 'Grande']], config.size) +
     seg('sens', 'Sensibilidade do joystick', [[0.75, 'Baixa'], [1, 'Média'], [1.35, 'Alta']], config.sens) +
