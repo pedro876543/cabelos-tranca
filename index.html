@@ -7066,7 +7066,7 @@ class Torre extends Area {
         this.setS('dica-explorar', true);
         this.game.ui.showHint(this.game.ui.fmt(TXT.dicaExplorar), 9);
       }
-      if (!this.game.state.flag('guia-janela') && (this.setaT >= 45 || (this.setaT >= 25 && this.visitouTerreo && this.visitouBib))) {
+      if (!this.game.state.flag('guia-janela') && (this.setaT >= 20 || (this.setaT >= 12 && this.visitouTerreo && this.visitouBib))) {
         this.game.state.set('guia-janela');
         this.game.ui.showHint(TXT.dicaJanela, 10);
       }
